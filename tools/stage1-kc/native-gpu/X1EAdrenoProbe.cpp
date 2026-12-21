@@ -17,6 +17,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
+#include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -361,6 +362,16 @@ static void probeGpuHardware(uint32_t powerMode)
                 waited += 10u;
             }
             if (gdscOn(cxHwCtrl)) {
+                /*
+                 * On warm reboots the gds hw controller can report PWR_ON on the
+                 * very first poll (waited == 0) while the CX rail/isolator
+                 * sequencer is still settling. Touching the GPUCC branch clocks
+                 * in that window has been observed to wedge the boot after the
+                 * "GPU_CX_GDSC enable (0 us)" line. Linux gdsc_enable() also
+                 * inserts settle delays between power-on, RETAIN_MEM/PERIPH and
+                 * RETAIN_FF_ENABLE; keep an unconditional delay for the fast path.
+                 */
+                IODelay(20);
                 uint32_t v = rd32(gpucc.va, kCcCxGdscr);
                 v |= (1u << 14) | (1u << 13); // RETAIN_MEM | RETAIN_PERIPH
                 wr32(gpucc.va, kCcCxGdscr, v);
@@ -375,9 +386,13 @@ static void probeGpuHardware(uint32_t powerMode)
         }
 
         if (gdscOn(cxGdscr) || gdscOn(cxHwCtrl)) {
+            IODelay(20);
+            IOLog("[x1e-gpu] GPUCC clock vote: CB=%#x AHB=%#x SMMU=%#x\n",
+                  rd32(gpucc.va, kCcCbClkCbcr), rd32(gpucc.va, kCcAhbCbcr), rd32(gpucc.va, kCcSmmuVoteCbcr));
             setBit0(gpucc.va, kCcCbClkCbcr);
             setBit0(gpucc.va, kCcAhbCbcr);
             setBit0(gpucc.va, kCcSmmuVoteCbcr);
+            IODelay(10);
             unsigned waited = 0;
             for (;;) {
                 smmuCbcr = rd32(gpucc.va, kCcSmmuVoteCbcr);
@@ -510,8 +525,21 @@ class X1EAdrenoProbe : public IOService {
     OSDeclareDefaultStructors(X1EAdrenoProbe)
 public:
     bool start(IOService *provider) override;
+private:
+    static void probeThread(void *arg, wait_result_t);
+    uint32_t fPowerMode = 3;
 };
 OSDefineMetaClassAndStructors(X1EAdrenoProbe, IOService)
+
+void X1EAdrenoProbe::probeThread(void *arg, wait_result_t)
+{
+    X1EAdrenoProbe *self = static_cast<X1EAdrenoProbe *>(arg);
+    IOLog("[x1e-gpu] async probe thread started (power=%u)\n", self->fPowerMode);
+    probeCmdDb();
+    probeGpuHardware(self->fPowerMode);
+    IOLog("[x1e-gpu] async probe thread finished\n");
+    self->release();
+}
 
 bool X1EAdrenoProbe::start(IOService *provider)
 {
@@ -522,11 +550,20 @@ bool X1EAdrenoProbe::start(IOService *provider)
     PE_parse_boot_argn("x1e-gpu-probe", &enableProbe, sizeof(enableProbe));
     PE_parse_boot_argn("x1e-gpu-power", &powerMode, sizeof(powerMode));
     IOLog("[x1e-gpu] X1EAdrenoProbe starting (probe=%u power=%u)\n", enableProbe, powerMode);
-    if (enableProbe) {
-        probeCmdDb();
-        probeGpuHardware(powerMode);
-    }
     registerService();
+    if (enableProbe) {
+        fPowerMode = powerMode;
+        retain();
+        thread_t thr = nullptr;
+        if (kernel_thread_start(probeThread, this, &thr) == KERN_SUCCESS) {
+            thread_deallocate(thr);
+        } else {
+            release();
+            IOLog("[x1e-gpu] async probe thread start failed; probing inline\n");
+            probeCmdDb();
+            probeGpuHardware(powerMode);
+        }
+    }
     return true;
 }
 
