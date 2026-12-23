@@ -53,7 +53,7 @@
   - Host tests passed: CDSP/NPU (including `test_cdsp_proxy.py`), `test_typec_dp` (default + ASUS), battery policy, CPU topology, memlat, USB poll/RX, Wi-Fi quality, free-wakeup, P0 orientation (default + ASUS), USB4 off/handback/R1/R3/lab, ASM NVMe, `tools/test_update.py`.
   - Pending: real 27.3 boot/hardware validation, Metal bundle rebuild with upstream loop-fmad/mip-write/IOSurface-free-wakeup changes, ASUS 120 Hz/USB4 hardware test, NPU runtime/dsp deployment. `archive/27.2-26B8125` remains at `c99d7ed`; no system disk or ESP changes were made.
 - [ ] **MTLBinaryArchive / renderbox precondition**: upstream NativeMetal main still returns `unsupported`; non-fatal after Weather texture fix.
-- [ ] **Photos gallery visual validation**: logged in and launched `Photos` (PID 7120) on `26B8125` with no crash and no `nmv2` errors; only the visual thumbnail check remains manual.
+- [x] **Photos gallery visual validation**: logged in and launched `Photos` (PID 7120) on `26B8125` with no crash and no `nmv2` errors; user confirmed the Photos gallery UI and thumbnails work normally on 2026-12-23.
 - [ ] **Mission Control widget flicker / Liquid Glass residue**: requires manual gesture and visual verification.
 - [ ] **App Store display/UI anomaly**: lacks screenshot/reproduction details.
 - [ ] **Restored app-window login flash**: user chose to keep TAL restoration; not actionable without changing that choice.
