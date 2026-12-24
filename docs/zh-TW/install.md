@@ -196,7 +196,7 @@ export X1E_MACHINE=asus-vivobook-s15
 tools/stage1-kc/build-kc-x1e.sh
 ```
 
-- `X1E_CAMERA_LINUX` 僅作 ASUS 裝置樹與暫存器規格參考，不把 Linux 驅動程式碼複製進 Darwin。
+- `X1E_CAMERA_LINUX` 僅作 ASUS 裝置樹與暫存器規格參考，不把 Linux 驅動程式碼複製進 Darwin。每次重建（包含 `X1E_KC_PROFILE=26C60` / 27.3）都必須保留此環境變數，否則 `build-kc-x1e.sh` 會漏掉 `X1ECamera`，CMIO 擴充功能回報 `debug.x1e_camera_next unavailable`，微信將無法開啟相機。
 - 本機 ASUS aarch64 Ubuntu 使用原生 `linux-aarch64` 工具鏈。
 - 產物包括 `kc-x1e.macho`、`.adt`、`.trustcache`、`.gpuaddon`、`UniXNU.efi`、`DarwinBoot.efi`。
 - 建置會自動執行 `verify_fileset_layout.py`，檢查 fileset 段包含/重疊、預連結資料、`kmod_info` 與 chained fixups。不要用 NOP、填充陣列或日誌長度維持歷史位址；前一份可開機 KC 僅作回滾備份。

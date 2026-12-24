@@ -196,7 +196,7 @@ export X1E_MACHINE=asus-vivobook-s15
 tools/stage1-kc/build-kc-x1e.sh
 ```
 
-- `X1E_CAMERA_LINUX` is read only for ASUS device-tree and register specifications; no Linux driver code is copied into Darwin.
+- `X1E_CAMERA_LINUX` is read only for ASUS device-tree and register specifications; no Linux driver code is copied into Darwin. Keep it exported for every rebuild, including `X1E_KC_PROFILE=26C60` / 27.3: without it `build-kc-x1e.sh` omits `X1ECamera`, and the CMIO extension then fails with `debug.x1e_camera_next unavailable` (WeChat cannot open the camera).
 - On the local aarch64 ASUS Ubuntu host, `build-kc-x1e.sh` uses the native `linux-aarch64` toolchain.
 - Outputs include `kc-x1e.macho`, `.adt`, `.trustcache`, `.gpuaddon`, `UniXNU.efi` and `DarwinBoot.efi`.
 - The build automatically runs `verify_fileset_layout.py` to check fileset containment/overlap, prelink metadata, `kmod_info`, and chained fixups. Do not preserve a historical address with NOPs, padding arrays, or log-string lengths; keep the previous bootable KC only as a rollback backup.
