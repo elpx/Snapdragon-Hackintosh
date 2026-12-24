@@ -41,6 +41,7 @@ extern "C" {
 #include "WifiScanResult.h"
 #include "WifiScanPolicy.h"
 #include "WifiDriverAvailability.h"
+#include "WifiScanCacheNotify.h"
 #include "X1EWifiEthernet.h"
 #include "X1EWifiAwdl.h"
 
@@ -78,7 +79,7 @@ enum {
 };
 enum { kScanTypeCached = 3 };   // the scan request's type: the held results, read at once
 enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10,
-       kEvScanCacheUpdated = 15, kEvDriverAvailable = 55 };
+       kEvScanCacheUpdated = X1E_A80211_EV_SCAN_CACHE_UPDATED, kEvDriverAvailable = 55 };
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
 // The association-done event: ten 52-byte AP records, then the result at 0x214 and its validity at 0x218.
@@ -162,6 +163,8 @@ sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
 thread_call_t gCachedScan;
 thread_call_t gCacheUpdatedCall;
+IOSimpleLock *gScanCacheLock;
+x1e_wifi_scan_cache_notify_state gScanCacheNotify;
 uint32_t gLogged[256 / 32];
 unsigned gRequests;
 
@@ -248,7 +251,7 @@ int post_event(uint32_t code, const void *payload, size_t length)
     msg.dv[1].data_length = static_cast<uint32_t>(length);
     msg.dv[1].data_ptr = const_cast<void *>(payload);
     const int error = x1e_kev_post(&msg);
-    if (code != kEvScanDone || error)
+    if ((code != kEvScanDone && code != kEvScanCacheUpdated) || error)
         log("a80211: event %u (%u bytes) -> %d\n", code, static_cast<unsigned>(length), error);
     return error;
 }
@@ -388,6 +391,8 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t)
 {
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     gScanCursor = 0;
+    // Held/cached results did not complete an on-air scan with fresh BSS entries; posting event
+    // 15 here would tell locationd to re-read an unchanged cache.
     post_event(kEvScanDone, nullptr, 0);
 }
 
@@ -395,7 +400,56 @@ void cached_scan_done(thread_call_param_t, thread_call_param_t)
 // cache; posting event 15 immediately lets locationd query the stale cache first.
 void cache_updated_event(thread_call_param_t, thread_call_param_t)
 {
-    post_event(kEvScanCacheUpdated, nullptr, 0);
+    bool emit = false;
+    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+    if (gScanCacheLock) {
+        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gScanCacheLock);
+        emit = x1e_wifi_scan_cache_notify_on_fire(&gScanCacheNotify, power_on);
+        IOSimpleLockUnlockEnableInterrupt(gScanCacheLock, ist);
+    } else {
+        emit = power_on;
+    }
+    if (emit)
+        post_event(kEvScanCacheUpdated, nullptr, 0);
+}
+
+void schedule_scan_cache_updated(bool on_air_completed, bool has_fresh_bss)
+{
+    if (!gCacheUpdatedCall)
+        return;
+    uint32_t delay_ms = 0;
+    bool arm = false;
+    const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+    const bool link_suppressed = gLinkSuppressed;
+    const uint64_t now = continuous_ms();
+    if (gScanCacheLock) {
+        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gScanCacheLock);
+        arm = x1e_wifi_scan_cache_notify_on_scan_done(&gScanCacheNotify, on_air_completed, has_fresh_bss, power_on,
+                                                      link_suppressed, now, &delay_ms);
+        IOSimpleLockUnlockEnableInterrupt(gScanCacheLock, ist);
+    } else if (on_air_completed && has_fresh_bss && power_on && !link_suppressed) {
+        arm = true;
+        delay_ms = X1E_WIFI_SCAN_CACHE_NOTIFY_DELAY_MS;
+    }
+    if (arm) {
+        uint64_t at;
+        clock_interval_to_deadline(delay_ms, kMillisecondScale, &at);
+        thread_call_enter_delayed(gCacheUpdatedCall, at);
+    }
+}
+
+void cancel_scan_cache_updated()
+{
+    bool cancel = false;
+    if (gScanCacheLock) {
+        IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gScanCacheLock);
+        cancel = x1e_wifi_scan_cache_notify_on_power_off(&gScanCacheNotify);
+        IOSimpleLockUnlockEnableInterrupt(gScanCacheLock, ist);
+    } else {
+        cancel = true;
+    }
+    if (cancel && gCacheUpdatedCall)
+        thread_call_cancel(gCacheUpdatedCall);
 }
 
 // ---- Apple80211 structures
@@ -1010,7 +1064,9 @@ int apple80211(bool set, apple80211req &rq)
             } else {
                 gLinkSuppressed = false;
             }
-            gPower = on;
+            __atomic_store_n(&gPower, on, __ATOMIC_RELEASE);
+            if (!on)
+                cancel_scan_cache_updated();
             if (on)
                 nw_wifi_defer_scan(1200); /* let wake firmware recovery settle before airportd scans */
             postDriverAvailable(false, on ? "power on" : "power off");
@@ -1233,6 +1289,9 @@ extern "C" void x1e_a80211_init(void)
 {
     gRing = static_cast<char *>(IOMallocData(kRingBytes));
     gRingLock = IOSimpleLockAlloc();
+    x1e_wifi_scan_cache_notify_init(&gScanCacheNotify);
+    gScanCacheLock = IOSimpleLockAlloc();
+    gCacheUpdatedCall = thread_call_allocate(cache_updated_event, nullptr);
     if (!gDriverAvailLock)
         gDriverAvailLock = IOSimpleLockAlloc();
     if (gDriverAvailLock) {
@@ -1294,12 +1353,13 @@ extern "C" void x1e_a80211_scan_done(void)
     gScanAirPending = false;
     __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
     gScanCursor = 0;
-    bool cacheUpdated = false;
+    bool freshBss = false;
     if (completed) {
         const uint64_t now = continuous_ms();
         // Coverage is credited only after a successful completion, never when the scan was merely queued.
         sheng_wifi_air_mark(&gAir, gScanAirMhz, gScanAirFreqs, now);
-        if (gPower && !gLinkSuppressed) {
+        const bool power_on = __atomic_load_n(&gPower, __ATOMIC_ACQUIRE);
+        if (power_on && !gLinkSuppressed) {
             uint64_t elapsed = now >= gScanAirStartMs ? now - gScanAirStartMs : 0;
             if (elapsed > 12000)
                 elapsed = 12000;
@@ -1307,7 +1367,7 @@ extern "C" void x1e_a80211_scan_done(void)
             nw_bss_info b;
             for (int i = 0, n = nw_wifi_bss_count(); i < n; ++i)
                 if (!nw_wifi_bss_get(i, &b) && b.age_ms <= freshMs) {
-                    cacheUpdated = true;
+                    freshBss = true;
                     break;
                 }
         }
@@ -1315,17 +1375,7 @@ extern "C" void x1e_a80211_scan_done(void)
     post_event(kEvScanDone, nullptr, 0);
     // macOS 27 airportd handles event 15 (SCAN_CACHE_UPDATED) separately and tells locationd to
     // re-read the scan cache. Without it CoreLocation sees scan counts but never usable APs.
-    if (cacheUpdated) {
-        if (!gCacheUpdatedCall)
-            gCacheUpdatedCall = thread_call_allocate(cache_updated_event, nullptr);
-        if (gCacheUpdatedCall) {
-            uint64_t at;
-            clock_interval_to_deadline(100u, kMillisecondScale, &at);
-            thread_call_enter_delayed(gCacheUpdatedCall, at);
-        } else {
-            post_event(kEvScanCacheUpdated, nullptr, 0);
-        }
-    }
+    schedule_scan_cache_updated(completed, freshBss);
 }
 
 extern "C" void x1e_a80211_connect_done(int result)
