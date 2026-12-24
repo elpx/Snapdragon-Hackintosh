@@ -621,7 +621,7 @@ def test_unixnu_toml_preserves_unknown_entries_custom_default_and_cpus10():
             'title = "macOS 27 (X1P 10-core custom)"\n'
             'type = "xnu"\n'
             'path = "Payloads/kc-x1e.macho"\n'
-            'args = "-v vc-text=1 cpus=10 sheng-smp=1 rootauth=0 amfi_get_out_of_my_way=1"\n'
+            'args = "-v vc-text=1 cpus=10 sheng-smp=1 rootauth=0 x1e-amfi-bypass=1"\n'
             'enabled = true\n'
             '\n[[entry]]\n'
             'id = "arch-linux"\n'

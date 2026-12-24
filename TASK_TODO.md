@@ -60,9 +60,10 @@
 - [ ] **iCloud 登录后部分内容加载异常（待复现/补充细节）**
   - 现象：用户报告登录 iCloud 后疑似出现 bug，有些东西会加载进来/加载异常；具体是哪些 App、页面或数据以及预期行为尚未确认。
   - 待办：复现并记录具体表现（截图/录屏）、涉及的系统版本与账号状态，采集 iCloud/CloudKit/`bird`/`akd`/`accountsd` 等相关 unified log，再判断是账号同步、UI 加载还是平台适配问题。
-- [ ] **隐私与安全性中麦克风无法给应用授权（2026-12-24 用户报告，待采集细节）**
-  - 现象：用户报告在“系统设置 → 隐私与安全性 → 麦克风”中疑似无法为应用添加/开启麦克风权限；具体应用、操作步骤、开关状态和是否有报错尚未确认。内置麦克风硬件采集此前已实测正常（音频 HAL 非零采集），当前问题疑点在 TCC/权限授予层。
-  - 待办：复现并补齐细节（截图/录屏、系统版本、应用是否出现在列表中、能否切换开关或列表为空），采集 `tccd`/`System Settings`/`coreaudiod` 日志，检查 `tccd` 服务状态与 TCC 数据库是否可写，再判断是 TCC 数据库/隐私面板问题还是应用签名/音频输入路径问题；可先用 `tccutil reset Microphone <bundle-id>` 或应用内直接触发麦克风请求验证是否弹窗。
+- [x] **隐私与安全性中麦克风/TCC 授权弹窗恢复（2026-12-24 修复并实测）**
+  - 根因：之前启动参数含 `amfi_get_out_of_my_way=1`，Apple AMFI 识别后会标记所有二进制为 platform binary，而第三方应用并非 Apple 签名，`tccd` 记录 `CS_PLATFORM_BINARY set but not AppleSigned; prompt policy is Deny` 并静默拒绝麦克风/相机/屏幕录制等授权（实测微信、网易云音乐及 `iCloudNotificationAgent` 均中招），系统设置面板因此没有对应授权行。
+  - 修复：XNU `0017-x1e-macos27-syscalls-and-amfi-bypass.patch` 的自定义绕过参数由 `amfi_get_out_of_my_way` 改为独立 `x1e-amfi-bypass`，所有 ASUS/通用 `config/unixnu*.toml` 与 `tools/test_update.py` 改为传 `x1e-amfi-bypass=1`，不再向 Apple AMFI 暴露原生关闭参数；本项目 XNU 层 library-validation/mmap/exec MAC 绕过仍生效。
+  - 验证（2026-12-24）：重新构建并部署 KC SHA-256 `5e9032255e56891b0b505212ff1cdfa5a1e17bee3495f6e8ed7bf1708e4172b6`、ADT `5fed1a097a989e2db959b999dc08666d0d288df35bddf8863d9076eefc45664a`；备份 `build/esp-backup/full-ESP-20261224-132222`、`UniXNU-20261224-132223`、`gpt-20261224-132222.bin`。启动参数为 `x1e-amfi-bypass=1`，14 个 native kext 及 WindowServer/NativeMetal 正常启动；打开微信的 `tccd` 流日志 `CS_PLATFORM_BINARY` 计数为 0，`SecStaticCodeCheckValidity` 对非 Apple 应用返回正常 `-67050`（不再被误判 platform binary）；触发 `kTCCServiceMicrophone` 请求出现 `AUTHREQ_PROMPTING` 与 `display_prompt: called`，无 `Policy disallows prompt`，权限弹窗链路恢复。用户可在微信语音/系统设置麦克风中确认实际开关。
 - [ ] **微信最小化/恢复时 Dock 动画先显示半窗（2026-12-24 用户报告，待复现/补充细节）**
   - 现象（用户报告）：微信使用 `command+m` 最小化时以及点击 Dock 微信图标恢复时，Dock 的“神奇/缩放”动画会先只显示微信窗口的一半，随后才显示完整动画；尚未确认“一半”指水平/垂直裁切一半、半尺寸还是半透明，也未确认 Dock 的“最小化窗口使用”设置为神奇还是缩放、其他 App 是否复现。
   - 当前证据与代码定位（静态，推断）：ASUS 配置启用 `x1e-dpu-flip=2`、`x1e-dpu-scale=1`、`x1e-surface-fence=1`。Dock 动画由 WindowServer/CoreAnimation 合成到主显示 IOSurface 后，`X1EGopDisplay.cpp` 的 `copyLoop()`/`dpuDirectFlip()` 做零拷贝直接翻转，并在翻转前按 `X1ESurfaceFence.h` 查询该表面的 GPU 写 fence；正常 2880×1620 全屏显示表面不进入 VIG0/VIG1 缩放路径。该现象更可能是动画首帧的窗口快照/合成帧在 GPU 完成前被显示或读取（或首帧使用了未完整绘制的快照），而不是 OLED/DPU 硬件故障；当前代码在 fence 超时/缺失时会跳过或回退等待，尚无证据证明存在具体漏等路径。

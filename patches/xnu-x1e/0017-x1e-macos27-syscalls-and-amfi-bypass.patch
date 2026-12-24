@@ -34,7 +34,7 @@ index fac307f..4b8fd99 100644
 +	static int off = -1;
 +	if (off < 0) {
 +		int v = 0;
-+		off = PE_parse_boot_argn("amfi_get_out_of_my_way", &v, sizeof(v)) && v != 0;
++		off = PE_parse_boot_argn("x1e-amfi-bypass", &v, sizeof(v)) && v != 0;
 +	}
 +	return off;
 +}
