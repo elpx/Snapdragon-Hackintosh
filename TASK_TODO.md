@@ -1,4 +1,4 @@
-# ASUS Vivobook S15 task TODO (updated 2026-12-23)
+# ASUS Vivobook S15 task TODO (updated 2026-12-24)
 
 > 自验证优先：只把能在本机通过日志/探针/构建结果验证的修复列入执行项；需要用户登录桌面或上游未修复的项目单独标注为阻塞。
 
@@ -52,6 +52,22 @@
   - Updated 27.3 artifacts (not booted; system disk not rebuilt): KC SHA-256 `dcc04ecf5b5641bc7c0bd340392ab3a073bff52ce03edad44aa7693a269f48fa`, ADT `53da9dc2d738db754c80c3d94596f2e333887788c51901fea25a62089a200aa8`, addon `3a0b69d50ae15d6df7e642a446c9d801f34e6b7e89390186bc636ae271a6942b`, trustcache `07dc863a7772b4d6ece412f40fc90fd337ae45de2f862316f1e588839846e0ee`.
   - Host tests passed: CDSP/NPU (including `test_cdsp_proxy.py`), `test_typec_dp` (default + ASUS), battery policy, CPU topology, memlat, USB poll/RX, Wi-Fi quality, free-wakeup, P0 orientation (default + ASUS), USB4 off/handback/R1/R3/lab, ASM NVMe, `tools/test_update.py`.
   - Pending: real 27.3 boot/hardware validation, Metal bundle rebuild with upstream loop-fmad/mip-write/IOSurface-free-wakeup changes, ASUS 120 Hz/USB4 hardware test, NPU runtime/dsp deployment. `archive/27.2-26B8125` remains at `c99d7ed`; no system disk or ESP changes were made.
+- [x] **软件 SecureToken / AppleKeyStore 与查找我的 Mac / 修改密码修复（2026-12-24 实测通过）**
+  - 方案：原生 `com.x1e.driver.KeyStore`（`tools/stage1-kc/native-keystore/X1EKeyStoreStandIn.cpp`，BSD-2-Clause-Patent，移植自 `yzddmr6/onepluspad-2pro-macos`）提供软件 `AppleKeyStore` / 设备与用户 keybag / `aks_fv_*` / SecureToken，替换 `com.apple.driver.AppleVPKeyStore`；KC 保留 `com.apple.driver.AppleVPCredentialManager` 与 `acm_fastsim=1`；ADT `/defaults` 增加 `no-effaceable-storage = 1`；`com.apple.keystore.filevault` 能力不再要求 root/requireAdmin，使 `coreautha` 可调用 `aks_fv_*`。
+  - 关键修复：selector 75 `fvVerify` 成功后必须把 `ACMCredentialTypePasscodeValidated2`（type 10）加入请求的 ACM 上下文，否则 `BootPolicy` 评估始终 `satisfied: 0`，LocalAuthentication 报 `Machine ownership is required.`（Subcode 19）。`ACMKernContextAddCredentialWithScope` 的调用者 mask 为 `0x02000000`，被 `Cred_VerifyCallerPermissions` 拒绝（type 10 要求 bits 40..63，`0xffffff0000000000`）；改为调用 provider 的 `AppleCredentialManager::ACMSecContextAddCredential`（`_AddCredential` 使用 bit 59 mask `0x0800000000000000`）。凭据 flags 为 `0x14`（base 4 + machine-owner 0x10），属性 `0x1f5`/`0x1f6`/`0x1f7` 为 user/token/zero keybag UUID（16 字节）。启动时 `findmydeviced`/`loginwindow` 会自动触发 selector 75；早先通过直接改 `AppleVPCredentialManager` `transportContext` bit0 的尝试会在启动时成功添加凭据但卡在 Apple logo，已弃用。
+  - 验证（2026-12-24）：KC 构建 `verify_fileset_layout PASS (108 members, 14 native kexts)`；部署备份 `build/esp-backup/full-ESP-20261224-125847`、`UniXNU-20261224-125847`、`gpt-20261224-125847.bin`；启动日志 `addCredentialToSet: Added kACMCredentialTypePasscodeValidated2(10)`，`coreauthd` `BootPolicy (satisfied: 1)`、`state: 2`；`sysadminctl -secureTokenStatus dengxl` 为 `Secure token is ENABLED`；用户实测系统设置修改密码成功；13:00:35 `FindMyMac state set as disabled, error: (null)`，13:00:38/56/58 均 `state reported as disabled`，无 `Cred_VerifyCallerPermissions denied`/`Machine ownership is required`，用户确认关闭时不再出现第二个 Mac 密码错误弹窗；13:01:01 之后重新启用的日志同样显示 `BootPolicy (satisfied: 1)`。当前偏好文件保持 `FMMEnabled = 1`（测试关闭后再启用）。
+  - 剩余限制：无 SEP/BAA；`findmydeviced` 的 UCRT/identity pre-check 仍通过本地 `x1e-absentd` MobileActivation 桥接返回 `com.apple.MobileActivation.ErrorDomain -1`，高级激活锁/丢失模式抹除证明仍不完整；软件 keybag 不提供硬件 SEP 隔离。旧 keychain 条目可能因 keybag provider 更换而丢失，保存的密码可能需要重新录入。
+- [ ] **iCloud 登录后部分内容加载异常（待复现/补充细节）**
+  - 现象：用户报告登录 iCloud 后疑似出现 bug，有些东西会加载进来/加载异常；具体是哪些 App、页面或数据以及预期行为尚未确认。
+  - 待办：复现并记录具体表现（截图/录屏）、涉及的系统版本与账号状态，采集 iCloud/CloudKit/`bird`/`akd`/`accountsd` 等相关 unified log，再判断是账号同步、UI 加载还是平台适配问题。
+- [ ] **隐私与安全性中麦克风无法给应用授权（2026-12-24 用户报告，待采集细节）**
+  - 现象：用户报告在“系统设置 → 隐私与安全性 → 麦克风”中疑似无法为应用添加/开启麦克风权限；具体应用、操作步骤、开关状态和是否有报错尚未确认。内置麦克风硬件采集此前已实测正常（音频 HAL 非零采集），当前问题疑点在 TCC/权限授予层。
+  - 待办：复现并补齐细节（截图/录屏、系统版本、应用是否出现在列表中、能否切换开关或列表为空），采集 `tccd`/`System Settings`/`coreaudiod` 日志，检查 `tccd` 服务状态与 TCC 数据库是否可写，再判断是 TCC 数据库/隐私面板问题还是应用签名/音频输入路径问题；可先用 `tccutil reset Microphone <bundle-id>` 或应用内直接触发麦克风请求验证是否弹窗。
+- [ ] **微信最小化/恢复时 Dock 动画先显示半窗（2026-12-24 用户报告，待复现/补充细节）**
+  - 现象（用户报告）：微信使用 `command+m` 最小化时以及点击 Dock 微信图标恢复时，Dock 的“神奇/缩放”动画会先只显示微信窗口的一半，随后才显示完整动画；尚未确认“一半”指水平/垂直裁切一半、半尺寸还是半透明，也未确认 Dock 的“最小化窗口使用”设置为神奇还是缩放、其他 App 是否复现。
+  - 当前证据与代码定位（静态，推断）：ASUS 配置启用 `x1e-dpu-flip=2`、`x1e-dpu-scale=1`、`x1e-surface-fence=1`。Dock 动画由 WindowServer/CoreAnimation 合成到主显示 IOSurface 后，`X1EGopDisplay.cpp` 的 `copyLoop()`/`dpuDirectFlip()` 做零拷贝直接翻转，并在翻转前按 `X1ESurfaceFence.h` 查询该表面的 GPU 写 fence；正常 2880×1620 全屏显示表面不进入 VIG0/VIG1 缩放路径。该现象更可能是动画首帧的窗口快照/合成帧在 GPU 完成前被显示或读取（或首帧使用了未完整绘制的快照），而不是 OLED/DPU 硬件故障；当前代码在 fence 超时/缺失时会跳过或回退等待，尚无证据证明存在具体漏等路径。
+  - 外部参照（上游公开报告，非本机实测）：macOS 27 上其他 App 从最小化恢复时也有 Genie 残影/嵌套矩形或窗口边缘闪烁的报告（例如 `openai/codex#32787`，改为 Scale 可规避；V2EX macOS 27 问题汇总中也有“只在从最小化拉出时出现边缘闪烁”），提示也可能是 macOS 27 CoreAnimation/Dock 动画或窗口快照行为，或与 NativeMetal 的交互有关。
+  - 待办：复现并录屏/截图（标明半窗方向与出现帧）、确认 Dock 动画设置及其他 App 对照；在 ASUS 采集 `WindowServer`/`Dock`/`QuartzCore`/`NativeAdrenoMetalV2` unified log 与 `X1EGopDisplay`/GPU 的 fence/帧跳过/copy fallback/reset 计数，必要时对比 Apple Silicon 参考机的 macOS 27.2/27.3，或切换 `x1e-dpu-flip`、`x1e-surface-fence` 做单变量对照；若改动显示/GPU 路径，按 `docs/zh-CN/benchmarks.md` 记录前后测并跑 `pixel_regression` 21/21。
 - [ ] **MTLBinaryArchive / renderbox precondition**: upstream NativeMetal main still returns `unsupported`; non-fatal after Weather texture fix.
 - [x] **Photos gallery visual validation**: logged in and launched `Photos` (PID 7120) on `26B8125` with no crash and no `nmv2` errors; user confirmed the Photos gallery UI and thumbnails work normally on 2026-12-23.
 - [ ] **Mission Control widget flicker / Liquid Glass residue**: requires manual gesture and visual verification.

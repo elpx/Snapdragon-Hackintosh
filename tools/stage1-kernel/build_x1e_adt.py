@@ -580,7 +580,7 @@ def build_adt(window_gib: int = 4, for_kc: bool = False, lp_sip0: int = 0, inclu
             cpus_node,
             psci_node,
             arm_io_node,
-            adt_node("defaults", properties=[("sleep-disabled", u32(1)), ("vmm-present", u32(0))]),
+            adt_node("defaults", properties=[("sleep-disabled", u32(1)), ("vmm-present", u32(0)), ("no-effaceable-storage", u32(1))]),
             adt_node("options"),
             product_node,
         ],

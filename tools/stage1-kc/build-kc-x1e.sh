@@ -188,6 +188,9 @@ USB_SRC="$ROOT/tools/stage1-kc/native-usb/X1EUsbXhci.cpp"
 USB_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EUsbXhci"
 GPU_PROBE_SRC="$ROOT/tools/stage1-kc/native-gpu/X1EAdrenoProbe.cpp"
 GPU_PROBE_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EAdrenoProbe"
+KEYSTORE_SRC="$ROOT/tools/stage1-kc/native-keystore/X1EKeyStoreStandIn.cpp"
+KEYSTORE_INC="$ROOT/tools/stage1-kc/native-keystore"
+KEYSTORE_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EKeyStore"
 WIFI_PROBE_SRC="$ROOT/tools/stage1-kc/native-wifi/X1EWifiProbe.cpp"
 WIFI_PROBE_OUT="$WORK/native-kexts${KCONF_SUFFIX}/X1EWifiProbe"
 export WIFI_PROBE_SRC WIFI_PROBE_OUT
@@ -220,7 +223,7 @@ fi
 python3 -I "$ROOT/tools/stage5-wifi/build-ath12k-objs.py" --incremental-awdl
 SDK_KERN_INC="$DVM/toolchains/sdks/MacOSX26.1.sdk/System/Library/Frameworks/Kernel.framework/Headers"
 NET_INC="$WORK/inc-net"
-mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$NET_INC/IOKit"
+mkdir -p "$AES_OUT" "$STANDIN_OUT" "$NVME_OUT" "$DISP_OUT" "$METAL_OUT" "$EAN_OUT" "$NET_OUT" "$HID_OUT" "$USB_OUT" "$GPU_PROBE_OUT" "$WIFI_PROBE_OUT" "$KEYSTORE_OUT" "$NET_INC/IOKit"
 # X1EEthernet needs Apple's open-source IONetworkingFamily-188 headers (APSL-2.0); the SDK's copy lacks the reserved
 # vtable slots it links against (_RESERVEDIONetworkController5 ...). Fetched once into build/.
 NET_HEADERS="${IONETWORKING_DIR:-$ROOT/build/IONetworkingFamily-188}"
@@ -236,7 +239,7 @@ if [ ! -f "$USB_OUT/OriginalUsbXhciABI.h" ]; then
     --out "$USB_OUT"
 fi
 
-python3 - "$RECIPE" "$AES_SRC" "$STANDIN_SRC" "$AES_INC" "$AES_OUT" "$STANDIN_OUT" "$NVME_SRC" "$NVME_OUT" "$SDK_KERN_INC" "$DISP_SRC" "$DISP_INC" "$DISP_OUT" "$METAL_SRC" "$METAL_OUT" "$EAN_SRC" "$EAN_OUT" "$NET_SRC" "$NET_OUT" "$NET_INC" "$HID_DIR" "$HID_OUT" "$USB_SRC" "$USB_OUT" "$GPU_PROBE_SRC" "$GPU_PROBE_OUT" <<'PY'
+python3 - "$RECIPE" "$AES_SRC" "$STANDIN_SRC" "$AES_INC" "$AES_OUT" "$STANDIN_OUT" "$NVME_SRC" "$NVME_OUT" "$SDK_KERN_INC" "$DISP_SRC" "$DISP_INC" "$DISP_OUT" "$METAL_SRC" "$METAL_OUT" "$EAN_SRC" "$EAN_OUT" "$NET_SRC" "$NET_OUT" "$NET_INC" "$HID_DIR" "$HID_OUT" "$USB_SRC" "$USB_OUT" "$GPU_PROBE_SRC" "$GPU_PROBE_OUT" "$KEYSTORE_SRC" "$KEYSTORE_INC" "$KEYSTORE_OUT" <<'PY'
 import json
 import os
 import shlex
@@ -267,6 +270,9 @@ hid_dir = Path(sys.argv[20]).resolve()
 hid_out = Path(sys.argv[21]).resolve()
 usb_src = Path(sys.argv[22]).resolve()
 usb_out = Path(sys.argv[23]).resolve()
+keystore_src = Path(sys.argv[26]).resolve()
+keystore_inc = Path(sys.argv[27]).resolve()
+keystore_out = Path(sys.argv[28]).resolve()
 
 record = json.JSONDecoder().raw_decode(recipe_path.read_text())[0]
 
@@ -1154,6 +1160,39 @@ if os.environ.get("X1E_USB4_U1") == "1":
         ]
     (usb4_out / "X1EUsb4.json").write_text(json.dumps(usb4_manifest, indent=2) + "\n")
 
+# Native software AppleKeyStore (BSD-2-Clause-Patent, adapted from OnePlus Pad 2 Pro):
+# replaces AppleVPKeyStore in the KC and provides software SecureToken / keybag / aks_fv_*.
+keystore_obj = keystore_out / "X1EKeyStoreStandIn.o"
+compile_obj(keystore_src, keystore_obj, extra_flags=[f"-I{keystore_inc}"])
+(keystore_out / "objects.json").write_text(json.dumps([str(keystore_obj)], indent=2) + "\n")
+(keystore_out / "X1EKeyStore.json").write_text(json.dumps({
+    "name": "X1EKeyStore",
+    "bundle": "com.x1e.driver.KeyStore",
+    "version": "1.0.0",
+    "objects": str(keystore_out / "objects.json"),
+    "start": "_x1e_keystore_start",
+    "stop": "_x1e_keystore_stop",
+    "libraries": {
+        "com.apple.kpi.bsd": "18.0.0",
+        "com.apple.kpi.iokit": "18.0.0",
+        "com.apple.kpi.libkern": "18.0.0",
+        "com.apple.kpi.mach": "18.0.0",
+        "com.apple.kpi.private": "18.0.0",
+        "com.apple.kpi.unsupported": "18.0.0",
+        "com.apple.driver.AppleVPCredentialManager": "1.0"
+    },
+    "personalities": {
+        "AppleKeyStore": {
+            "CFBundleIdentifier": "com.x1e.driver.KeyStore",
+            "IOClass": "AppleKeyStore",
+            "IOMatchCategory": "AppleKeyStore",
+            "IOProviderClass": "IOResources",
+            "IOResourceMatch": "IOKit",
+            "IOUserClientClass": "AppleKeyStoreUserClient"
+        }
+    }
+}, indent=2) + "\n")
+
 PY
 
 echo "==> [5/5] Assembling MH_FILESET Kernel Collection in $OUT_EFI..."
@@ -1183,7 +1222,7 @@ SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
   "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
-  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
+  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "$KEYSTORE_OUT/X1EKeyStore.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 
 grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$WORK/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
 if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "$WORK/kc-build${KCONF_SUFFIX}.log"; then

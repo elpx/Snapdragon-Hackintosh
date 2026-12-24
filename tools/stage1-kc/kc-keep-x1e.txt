@@ -1,5 +1,7 @@
-# 阶段 1.3 裸机 KC 保留清单：xnulinux-dvm/configs/kc-keep.txt 去掉 VirtualMac 专用的 AppleVirtualPlatform / AppleVPKeyStore / AppleVPCredentialManager
-# （hosted 靠 XnuEAN 伪造 AppleNVMeEAN 才能用；裸机上 AppleVirtualPlatformXART 派生 xART 密钥会 panic）。依据：onepluspad-2pro-macos kernel/config/desktop-kc-keep.txt 同样不含这三个。
+# 阶段 1.3 裸机 KC 保留清单：基于 xnulinux-dvm/configs/kc-keep.txt；保留 AppleVPCredentialManager
+# （提供 AppleCredentialManager，配合 acm_fastsim=1 做软件 ACM），移除 AppleVPKeyStore，
+# 由原生 com.x1e.driver.KeyStore 提供软件 AppleKeyStore / keybag / SecureToken (aks_fv_*)。
+# （hosted 靠 XnuEAN 伪造 AppleNVMeEAN 才能用；裸机上 AppleVirtualPlatformXART 派生 xART 密钥会 panic）。
 com.apple.security.AppleImage4
 com.apple.driver.AppleMobileFileIntegrity
 com.apple.security.sandbox
@@ -25,7 +27,7 @@ com.apple.iokit.IOMobileGraphicsFamily
 com.apple.iokit.IOAVFamily
 com.apple.driver.AppleVirtualPlatform
 com.apple.driver.AppleVPCredentialManager
-com.apple.driver.AppleVPKeyStore
+# AppleVPKeyStore removed: replaced by native com.x1e.driver.KeyStore (software AppleKeyStore / SecureToken).
 com.apple.driver.usb.AppleUSBCommon
 com.apple.iokit.IOUSBHostFamily
 com.apple.driver.usb.AppleUSBXHCI
