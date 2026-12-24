@@ -1,0 +1,79 @@
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -19,6 +19,7 @@
+ static char reg_alpha2[3] = "00";
+ static u64 next_chan_refresh;
+ static uint32_t last_chan_sig;
++static u64 ui_defer_scan_until_ms; /* hold UI scans briefly after airportd re-enables the radio (wake recovery) */
+ /* When each held network was last heard, in ms of the clock that counts sleep: its age is taken from this at the read.
+  * cfg80211 stamps a frame with jiffies, which stand still while the system sleeps. The lead of the sleep-counting clock
+  * over jiffies is kept for the last few wakes, so a frame from before a sleep is as old as that sleep and more.
+@@ -425,7 +426,7 @@
+   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
+   bss_count = rx_drops = 0; scan_ack_pending = false;
+   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
+-  scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
++  scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0; ui_defer_scan_until_ms = 0;
+   join_waiting = false; join_deadline = 0; wake_count = 0; lead_before = clock_lead(lx_now_ms());
+   memset(&p2p_vdevs, 0, sizeof(p2p_vdevs));
+   memset(&p2p_coex, 0, sizeof(p2p_coex)); p2p_coex.radio_enabled = true;
+@@ -545,6 +546,13 @@
+   /* switching Wi-Fi off is the way out of the AWDL-only diagnostic mode */
+   if (!enabled) nw_awdl_bridge_radio_off();
+ }
++void nw_wifi_defer_scan(unsigned ms) {
++  if (!ms) return;
++  u64 until = lx_now_ms() + ms;
++  lx_shared_spin_lock(&boundary_lock);
++  if (until > ui_defer_scan_until_ms) ui_defer_scan_until_ms = until;
++  lx_shared_spin_unlock(&boundary_lock);
++}
+ int nw_wifi_bss_count(void) { lx_shared_spin_lock(&boundary_lock); unsigned count = bss_count; lx_shared_spin_unlock(&boundary_lock); return count; }
+ int nw_wifi_bss_get(int index, struct nw_bss_info *out) {
+   if (!out) return -EINVAL; lx_shared_spin_lock(&boundary_lock);
+@@ -845,10 +853,11 @@
+     if (!hw_scanning) { active_scan_unscoped = false; promote_queued_scan_locked(); }
+   }
+   bool scan_ack = scan_ack_pending; scan_ack_pending = false;
+-  pending = ui; bool power_changing = radio.pending; lx_shared_spin_unlock(&boundary_lock);
++  pending = ui; bool power_changing = radio.pending; u64 defer_until = ui_defer_scan_until_ms; lx_shared_spin_unlock(&boundary_lock);
+   if (scan_ack && nw_events.scan_done) nw_events.scan_done();
+   if (power_changing) { memzero_explicit(&pending, sizeof(pending)); nw_mainline_poll(); return; }
+-  if (pending.operation) {
++  bool defer_scan = pending.operation == NW_CONTROL_SCAN_REQUEST && lx_now_ms() < defer_until;
++  if (pending.operation && !defer_scan) {
+     u8 bytes[512]; struct nw_control_builder b;
+     int result = nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+     if (!result && pending.operation == NW_CONTROL_JOIN_REQUEST) {
+@@ -913,6 +922,7 @@
+ }
+ void nw_mainline_shutdown(void) {
+   lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
++  ui_defer_scan_until_ms = 0;
+   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
+   clear_connection(NW_STA_OFF); epoch++;
+   sync_p2p_coex_locked(); p2p_preempt_reason = NW_ROC_END_NONE;
+@@ -934,7 +944,12 @@
+ unsigned nw_mainline_next_wait_ms(unsigned maximum) {
+   lx_shared_spin_lock(&boundary_lock);
+   if (p2p_preempt_reason != NW_ROC_END_NONE) { lx_shared_spin_unlock(&boundary_lock); return 0; }
+-  uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, lx_now_ms()) : UINT32_MAX;
++  u64 now = lx_now_ms();
++  uint32_t wait = p2p_roc.state != NW_ROC_IDLE ? nw_roc_next_wait_ms(&p2p_roc, now) : UINT32_MAX;
++  if (ui.operation == NW_CONTROL_SCAN_REQUEST && ui_defer_scan_until_ms > now) {
++    u64 left = ui_defer_scan_until_ms - now;
++    if (left < (u64)wait) wait = (uint32_t)left;
++  }
+   lx_shared_spin_unlock(&boundary_lock);
+   unsigned best = wait < maximum ? (unsigned)wait : maximum;
+   return nw_awdl_bridge_next_wait_ms(best);
+--- a/src/nw_mainline.h
++++ b/src/nw_mainline.h
+@@ -13,6 +13,7 @@
+ void nw_mainline_rate_update(const unsigned char *bssid, unsigned rate);
+ void nw_mainline_signal_update(const unsigned char *bssid, int signal);
+ void nw_mainline_shutdown(void);
++void nw_wifi_defer_scan(unsigned ms);
+ int nw_mainline_pending(void);
+ unsigned nw_rx_backlog(void);
+ unsigned nw_rx_dropped(void);

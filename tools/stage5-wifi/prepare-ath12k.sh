@@ -30,6 +30,7 @@ mkdir -p "$(dirname "$SRC")"
 git clone -q "$REPO" "$SRC"
 git -C "$SRC" checkout -q "$BASE"
 git -C "$SRC" apply --whitespace=nowarn "$PATCH"
+git -C "$SRC" apply --whitespace=nowarn "$ROOT/patches/drivers/Ath12kWifi-wake-scan-settle.patch"
 chmod +x "$SRC/tools/test-awdl-proto.py" "$SRC/tools/test-p2p-awdl.py" 2>/dev/null || true
 echo "$BASE" > "$SRC/.ref-revision"
 

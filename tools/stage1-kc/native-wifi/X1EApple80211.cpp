@@ -47,6 +47,7 @@ extern "C" {
 static_assert(SHENG_WIFI_SCAN_FREQUENCIES == NW_WIFI_SCAN_FREQUENCIES_MAX, "the frequencies a scan request carries");
 
 // X1EWifi.cpp
+extern "C" void nw_wifi_defer_scan(unsigned ms);
 extern "C" void x1e_wifi_wake(void);
 extern "C" void x1e_wifi_log(const char *line);
 extern "C" void x1e_wifi_en0_link(int up);
@@ -1010,6 +1011,8 @@ int apple80211(bool set, apple80211req &rq)
                 gLinkSuppressed = false;
             }
             gPower = on;
+            if (on)
+                nw_wifi_defer_scan(1200); /* let wake firmware recovery settle before airportd scans */
             postDriverAvailable(false, on ? "power on" : "power off");
             nw_wifi_power(on);
             x1e_wifi_awdl_radio_power(on ? 1 : 0);
