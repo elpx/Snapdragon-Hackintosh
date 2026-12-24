@@ -353,6 +353,11 @@ def test_macos_userland_update_and_rollback():
         plist_v1 = fake_repo / "tools" / "stage5-bt"
         plist_v1.mkdir(parents=True)
         (plist_v1 / "org.x1e.bluetool.plist").write_text("<plist>v1</plist>\n", encoding="utf-8")
+        macos_tools_v1 = fake_repo / "tools" / "macos"
+        macos_tools_v1.mkdir(parents=True)
+        (macos_tools_v1 / "x1e-smc-boot.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (macos_tools_v1 / "com.x1e.smc-enable.plist").write_text("<plist>smc-v1</plist>\n", encoding="utf-8")
+        (macos_tools_v1 / "x1e-powerlog.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
 
         # Read-only preview writes nothing.
         assert (
@@ -379,6 +384,9 @@ def test_macos_userland_update_and_rollback():
         )
         assert installed_nm.read_bytes() == b"metal-binary-v1"
         assert (mac_root / "Library" / "GPUBundles" / "NativeAdrenoMetal.publish").is_file()
+        assert (mac_root / "usr" / "local" / "libexec" / "x1e-smc-boot.sh").read_text(encoding="utf-8") == "#!/bin/sh\nexit 0\n"
+        assert (mac_root / "Library" / "LaunchDaemons" / "com.x1e.smc-enable.plist").read_text(encoding="utf-8") == "<plist>smc-v1</plist>\n"
+        assert (mac_root / "usr" / "local" / "libexec" / "x1e-powerlog.sh").is_file()
 
         # Re-running unchanged is a no-op.
         assert (
@@ -1031,6 +1039,65 @@ def test_darwin_codesign_idempotence():
         assert MOD.sha256_tree(installed) == v1_signed_sha
 
 
+def test_powerlog_and_smc_boot_helpers():
+    """Verify live-Darwin update hooks that repair PowerLog/SMC configuration."""
+    from unittest import mock
+
+    # Fake/non-Darwin roots are strict no-ops.
+    with mock.patch.object(MOD.subprocess, "run") as run:
+        MOD._ensure_powerlog_darwin(Path("/tmp/not-live-root"))
+        MOD._activate_smc_boot_darwin(Path("/tmp/not-live-root"))
+        run.assert_not_called()
+
+    # PowerLog: missing SMCMonitorCadence -> write 0 once, then kickstart a loaded job.
+    calls: list[list[str]] = []
+    state = {"written": False}
+
+    def fake_powerlog_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if cmd[:2] == ["defaults", "read"]:
+            return subprocess.CompletedProcess(cmd, 0 if state["written"] else 1, "0\n" if state["written"] else "", "")
+        if cmd[:2] == ["defaults", "write"]:
+            state["written"] = True
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    with (
+        mock.patch.object(MOD.platform, "system", return_value="Darwin"),
+        mock.patch.object(MOD.os, "geteuid", return_value=0, create=True),
+        mock.patch.object(MOD.subprocess, "run", side_effect=fake_powerlog_run),
+    ):
+        MOD._ensure_powerlog_darwin(Path("/"))
+        assert ["defaults", "write", MOD.POWERLOG_PLIST, "SMCMonitorCadence", "-int", "0"] in calls
+        assert ["launchctl", "kickstart", "-k", "system/com.apple.PerfPowerServices"] in calls
+        calls.clear()
+        MOD._ensure_powerlog_darwin(Path("/"))
+        assert calls == [["defaults", "read", MOD.POWERLOG_PLIST, "SMCMonitorCadence"]]
+
+    # AppleSMC boot job: bootstrap when installed files exist and the job is not loaded.
+    smc_calls: list[list[str]] = []
+
+    def fake_smc_run(cmd, **kwargs):
+        smc_calls.append(list(cmd))
+        rc = 1 if cmd[:2] == ["launchctl", "print"] else 0
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    with (
+        mock.patch.object(MOD.platform, "system", return_value="Darwin"),
+        mock.patch.object(MOD.os, "geteuid", return_value=0, create=True),
+        mock.patch.object(MOD.Path, "is_file", return_value=True),
+        mock.patch.object(MOD.subprocess, "run", side_effect=fake_smc_run),
+    ):
+        MOD._activate_smc_boot_darwin(Path("/"))
+    assert ["launchctl", "enable", "system/com.x1e.smc-enable"] in smc_calls
+    assert [
+        "launchctl",
+        "bootstrap",
+        "system",
+        str(MOD.Path("/Library/LaunchDaemons/com.x1e.smc-enable.plist")),
+    ] in smc_calls
+
+
 if __name__ == "__main__":
     test_preflight_validators()
     test_esp_readonly_delta_rotation_and_rollback()
@@ -1040,6 +1107,7 @@ if __name__ == "__main__":
     test_dual_esp_bootnext_partition_and_loader_matching()
     test_cross_platform_gpt_backup_parser()
     test_macos_userland_update_and_rollback()
+    test_powerlog_and_smc_boot_helpers()
     test_darwin_codesign_idempotence()
     test_real_fat32_image_integration_on_darwin()
     print("test_update: PASS")

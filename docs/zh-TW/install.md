@@ -260,6 +260,21 @@ bash tools/stage5-camera/cmio/build.sh
 sudo tools/apfs-repair-cloneinfo.py /dev/nvme0n1p19 --repair
 ```
 
+### 電池、AppleSMC 樁與 PowerLog
+
+ASUS 資料卷必須同時包含 `com.x1e.smc-enable.plist`（搭配 `/usr/local/libexec/x1e-smc-boot.sh`）與 `/Library/Preferences/com.apple.powerlogd.plist` 中的 `SMCMonitorCadence=0`：前者在開機後發佈最小 AppleSMC 樁，讓 `powerd` 能下發 80/75 充電上限（`CHLS`）；後者關閉沒有真實 SMC 的機器上無效且會讓 `PerfPowerServices` 空轉的 SMC 輪詢，同時保留電池歷史紀錄。
+
+離線安裝 Data 卷時執行 seed 並安裝兩個檔案（範例路徑 `/dev/nvme0n1p19`），之後照常執行 `apfs-repair-cloneinfo.py --repair`：
+
+```bash
+sudo tools/qemu-apfs-seed-perfpower.sh --image /dev/nvme0n1p19
+sudo tools/qemu-apfs-install-files.py --image /dev/nvme0n1p19 \
+  --file tools/macos/x1e-smc-boot.sh=/usr/local/libexec/x1e-smc-boot.sh:0755 \
+  --file tools/macos/com.x1e.smc-enable.plist=/Library/LaunchDaemons/com.x1e.smc-enable.plist:0644
+```
+
+已開機的 macOS 上，`sudo tools/update.py macos --execute` 現在會自動安裝/更新 `smc-boot`、`smc-enable-plist`、`powerlog-script` 元件，載入 `com.x1e.smc-enable`，並確保 `SMCMonitorCadence=0` 且重新啟動執行中的 `PerfPowerServices`。也可以手動執行 `sudo /usr/local/libexec/x1e-powerlog.sh enable`（或 `disable`/`status`/`guard`）。重新開機後驗證 `sysctl debug.x1e_smc` 為 1、`sudo defaults read /Library/Preferences/com.apple.powerlogd.plist SMCMonitorCadence` 為 0，並檢查 `system_profiler SPPowerDataType` 的充電狀態與 80/75 充電上限。
+
 ## 9. 部署 ESP 並開機
 
 內建 NVMe ESP 使用同時可鏈式啟動 Ubuntu 與 Windows 的 ASUS 選單：

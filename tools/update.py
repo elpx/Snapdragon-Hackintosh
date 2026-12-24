@@ -2162,6 +2162,27 @@ MACOS_COMPONENTS: Tuple[MacComponentSpec, ...] = (
         mode=0o644,
     ),
     MacComponentSpec(
+        name="smc-boot",
+        src_rel="tools/macos/x1e-smc-boot.sh",
+        dst_rel="usr/local/libexec/x1e-smc-boot.sh",
+        is_dir=False,
+        mode=0o755,
+    ),
+    MacComponentSpec(
+        name="smc-enable-plist",
+        src_rel="tools/macos/com.x1e.smc-enable.plist",
+        dst_rel="Library/LaunchDaemons/com.x1e.smc-enable.plist",
+        is_dir=False,
+        mode=0o644,
+    ),
+    MacComponentSpec(
+        name="powerlog-script",
+        src_rel="tools/macos/x1e-powerlog.sh",
+        dst_rel="usr/local/libexec/x1e-powerlog.sh",
+        is_dir=False,
+        mode=0o755,
+    ),
+    MacComponentSpec(
         name="absentd",
         src_rel="build/stage4-absentd/x1e-absentd",
         dst_rel="usr/local/libexec/x1e-absentd",
@@ -2266,6 +2287,112 @@ def _activate_bluetool_darwin(macos_root: Path) -> None:
         print("WARNING: org.x1e.bluetool is not loaded after activation", file=sys.stderr)
 
 
+def _activate_smc_boot_darwin(macos_root: Path) -> None:
+    """Install/load the AppleSMC stand-in boot job on a live macOS root.
+
+    The boot script publishes the minimal AppleSMC stand-in after powerd/battery
+    services are ready, which lets powerd apply the 80/75 charge limit (CHLS)
+    over the standard SMC interface.
+    """
+    if platform.system() != "Darwin" or macos_root != Path("/"):
+        return
+    plist = Path("/Library/LaunchDaemons/com.x1e.smc-enable.plist")
+    script = Path("/usr/local/libexec/x1e-smc-boot.sh")
+    if not plist.is_file() or not script.is_file():
+        print("WARNING: AppleSMC boot job files missing; skipping activation", file=sys.stderr)
+        return
+
+    def run_launchctl(args: Sequence[str], *, check: bool = False) -> subprocess.CompletedProcess:
+        res = subprocess.run(
+            ["launchctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        if check and res.returncode != 0:
+            raise UpdateError(f"launchctl {' '.join(args)} failed (exit {res.returncode})")
+        return res
+
+    if os.geteuid() != 0:
+        print("WARNING: skipping com.x1e.smc-enable activation; run with sudo", file=sys.stderr)
+        return
+    run_launchctl(["enable", "system/com.x1e.smc-enable"])
+    loaded = run_launchctl(["print", "system/com.x1e.smc-enable"]).returncode == 0
+    if not loaded:
+        res = subprocess.run(
+            ["launchctl", "bootstrap", "system", str(plist)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if res.returncode != 0:
+            print(
+                f"WARNING: failed to bootstrap com.x1e.smc-enable: {res.stderr.strip()}",
+                file=sys.stderr,
+            )
+            return
+        print("AppleSMC: loaded com.x1e.smc-enable boot job")
+        return
+    sysctl_res = subprocess.run(
+        ["/usr/sbin/sysctl", "-n", "debug.x1e_smc"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+    )
+    if sysctl_res.returncode == 0 and sysctl_res.stdout.strip() == "1":
+        return
+    run_launchctl(["kickstart", "-k", "system/com.x1e.smc-enable"])
+    print("AppleSMC: kicked off x1e-smc-boot.sh to enable debug.x1e_smc")
+
+
+POWERLOG_PLIST = "/Library/Preferences/com.apple.powerlogd.plist"
+
+
+def _ensure_powerlog_darwin(macos_root: Path) -> None:
+    """Keep PowerLog's SMC polling disabled on X1E hardware (no real SMC).
+
+    PowerLog (PerfPowerServices) still records battery history, but its
+    PLSMCMetricsAgent can spin forever in SMC key enumeration when no real SMC
+    exists.  SMCMonitorCadence=0 disables only that sensor-monitoring loop.
+    """
+    if platform.system() != "Darwin" or macos_root != Path("/"):
+        return
+    if os.geteuid() != 0:
+        print("WARNING: skipping SMCMonitorCadence=0 update; run with sudo", file=sys.stderr)
+        return
+    plist = POWERLOG_PLIST
+
+    def read_cadence() -> Optional[str]:
+        res = subprocess.run(
+            ["defaults", "read", plist, "SMCMonitorCadence"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return res.stdout.strip() if res.returncode == 0 else None
+
+    current = read_cadence()
+    if current == "0":
+        return
+    write = subprocess.run(
+        ["defaults", "write", plist, "SMCMonitorCadence", "-int", "0"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if write.returncode != 0:
+        raise UpdateError(f"defaults write {plist} SMCMonitorCadence=0 failed: {write.stderr.strip()}")
+    if read_cadence() != "0":
+        raise UpdateError("SMCMonitorCadence did not verify as 0 after write")
+    print(f"PowerLog: set SMCMonitorCadence=0 in {plist} (was {current or 'unset'})")
+    probe = subprocess.run(
+        ["launchctl", "print", "system/com.apple.PerfPowerServices"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    if probe.returncode == 0:
+        subprocess.run(
+            ["launchctl", "kickstart", "-k", "system/com.apple.PerfPowerServices"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        print("PowerLog: restarted com.apple.PerfPowerServices")
+
+
 def update_macos_local(
     macos_root: Path,
     *,
@@ -2328,6 +2455,8 @@ def update_macos_local(
         if not actionable:
             if bt_selected:
                 _activate_bluetool_darwin(macos_root)
+            _activate_smc_boot_darwin(macos_root)
+            _ensure_powerlog_darwin(macos_root)
             print("\nAll built macOS userland components match SHA-256; nothing to write.")
             return None
 
@@ -2406,6 +2535,8 @@ def update_macos_local(
 
         if bt_changed or bt_selected:
             _activate_bluetool_darwin(macos_root)
+        _activate_smc_boot_darwin(macos_root)
+        _ensure_powerlog_darwin(macos_root)
 
         print(f"\nBacked up previous userland snapshot -> {backup_dir}")
         print(f"Updated {len(actionable)} macOS userland component(s) atomically (SHA-256 verified).")

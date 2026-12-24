@@ -260,6 +260,21 @@ Writing the Data volume through QEMU + `linux-apfs-rw` can leave a stale `clonei
 sudo tools/apfs-repair-cloneinfo.py /dev/nvme0n1p19 --repair
 ```
 
+### Battery, AppleSMC shim and PowerLog
+
+The ASUS Data volume must contain both `com.x1e.smc-enable.plist` (with `/usr/local/libexec/x1e-smc-boot.sh`) and `SMCMonitorCadence=0` in `/Library/Preferences/com.apple.powerlogd.plist`: the former publishes the minimal AppleSMC shim after boot so `powerd` can apply the 80/75 charge limit (`CHLS`); the latter disables useless PowerLog SMC polling that spins `PerfPowerServices` on hardware with no real SMC while keeping battery history records.
+
+For an offline Data-volume install, run the seed script and install the two files (example partition `/dev/nvme0n1p19`), then run `apfs-repair-cloneinfo.py --repair` as usual:
+
+```bash
+sudo tools/qemu-apfs-seed-perfpower.sh --image /dev/nvme0n1p19
+sudo tools/qemu-apfs-install-files.py --image /dev/nvme0n1p19 \
+  --file tools/macos/x1e-smc-boot.sh=/usr/local/libexec/x1e-smc-boot.sh:0755 \
+  --file tools/macos/com.x1e.smc-enable.plist=/Library/LaunchDaemons/com.x1e.smc-enable.plist:0644
+```
+
+On a live macOS install, `sudo tools/update.py macos --execute` now installs/updates the `smc-boot`, `smc-enable-plist` and `powerlog-script` components, loads `com.x1e.smc-enable`, and ensures `SMCMonitorCadence=0` while restarting a running `PerfPowerServices`. You can also run `sudo /usr/local/libexec/x1e-powerlog.sh enable` manually (or `disable`/`status`/`guard`). After reboot verify `sysctl debug.x1e_smc` is 1, `sudo defaults read /Library/Preferences/com.apple.powerlogd.plist SMCMonitorCadence` is 0, and check `system_profiler SPPowerDataType` for charging state and the 80/75 limit.
+
 ## 9. Deploy the ESP and boot
 
 The internal NVMe ESP uses the ASUS menu that also chainloads Ubuntu and Windows:

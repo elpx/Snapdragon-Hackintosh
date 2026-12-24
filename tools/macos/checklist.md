@@ -9,6 +9,7 @@
 - [ ] TF 卡已经插入机身卡槽
 - [ ] 支持 DP Alt Mode 的显示器已经接到左侧 USB-C 口
 - [ ] macOS 已登录，蓝牙保持开启
+- [ ] 新装或更新后：`sysctl debug.x1e_smc` 为 1，`SMCMonitorCadence` 为 0，`PerfPowerServices` 不占用单核（见 `docs/zh-CN/install.md` 电池、AppleSMC 桩与 PowerLog 一节）
 - [ ] 记录本次测试时间，方便检查日志
 
 ## 一键收集
