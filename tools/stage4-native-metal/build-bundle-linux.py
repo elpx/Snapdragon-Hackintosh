@@ -145,6 +145,37 @@ def build_rust_archive(native: Path, native_src: Path, out_archive: Path) -> Non
     run([str(objcopy), *redefine, str(rust_lib), str(out_archive)])
 
 
+def apply_gl_mipmap_targetinfo(frontend: Path) -> None:
+    """Apply the ASUS post-frontend Metal overlay (MTLAssetUpgraderD / OpenGL mipmap).
+
+    This runs after the pinned Photos XR patch so the pinned base frontend
+    digest and Photos patch stay unchanged. The patch is applied to the
+    generated copy in the work directory, never to the shared source tree.
+    """
+    if "nm_v2_target_device_architecture" in frontend.read_text():
+        return
+    patch_path = (
+        ROOT
+        / "tools/stage4-native-metal/patches/NativeMetal-x1e-gl-mipmap-targetinfo.patch"
+    )
+    if not patch_path.is_file():
+        raise SystemExit(f"missing supplemental Metal patch: {patch_path}")
+    patch_text = patch_path.read_text()
+    marker = "diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    start = patch_text.index(marker)
+    end = patch_text.find("\ndiff --git ", start + len(marker))
+    section = patch_text[start : (end + 1 if end >= 0 else None)]
+    section = section.replace(
+        "a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", "NativeAdrenoMetalV2.mm"
+    )
+    section = section.replace(
+        "b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", "NativeAdrenoMetalV2.mm"
+    )
+    run(["patch", "-p0", "--batch", "--forward"], cwd=frontend.parent, input=section, text=True)
+    if "nm_v2_target_device_architecture" not in frontend.read_text():
+        raise SystemExit("supplemental Metal patch did not add targetDeviceArchitecture")
+
+
 def main() -> None:
     trace_raw = os.environ.get("X1E_PHOTOS_XR_TRACE", "0")
     if trace_raw not in ("0", "1"):
@@ -246,6 +277,8 @@ def main() -> None:
                 cwd=obj,
                 stdin=patch_file,
             )
+
+    apply_gl_mipmap_targetinfo(frontend)
 
     common = common_flags(args.sdk)
     air_flags = common + [
