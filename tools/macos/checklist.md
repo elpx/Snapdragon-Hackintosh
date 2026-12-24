@@ -142,6 +142,8 @@ killall Dock Finder iconservicesagent
 - [ ] “系统设置 → 隐私与安全性”能够打开
 - [ ] “照片”、壁纸设置等此前修复的项目没有回归
 - [ ] USB-A 口仍能识别已插入设备
+- [ ] 合盖睡眠约 10 秒后开盖能唤醒继续显示（新 KC 含 PM ptrauth/shutdown 守卫；`sysctl machdep.x1e_sleep` 的 `last_reason` 应为 `lid(3)` 且 `count` 增长）
+- [ ] 重启/关机能够完成；若仍生成 `shutdown_stall_*.shutdownStall` 或耗时明显变长，请记录时间点（2026-12-24 17:35 已知仍会生成 shutdown stall 报告，待继续定位）
 - [ ] 开机后没有新的 `locationd` 启动崩溃报告（`ls -lt /Library/Logs/DiagnosticReports/locationd-*.ips`）；`sh tools/macos/x1e-corelocation-cohorts.sh status` 应显示 `CLAutoCohort=0`；若诊断为系统默认，运行 `sudo sh tools/macos/x1e-corelocation-cohorts.sh disable` 并重启
 - [ ] `x1e-verify-all.command` 中新增性能项为 PASS：
   - [ ] CPUCP MEMLAT 已启用
