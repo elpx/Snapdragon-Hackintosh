@@ -59,7 +59,7 @@ The full Linux-only procedure, limits and local workflow are in [ASUS port and L
   <sub>ASUS Vivobook S 15 running macOS 27: the product name and Qualcomm CPU are visible; the compatibility Name field remains MacBook Pro for now.</sub>
 </p>
 
-Legend: **measured** = verified on ASUS hardware; **built/simulated** = compiled and host-tested but not yet verified on ASUS; **pending** = not yet tested; **not ported** = future work.
+Legend: **measured** = verified on ASUS hardware; **built/simulated** = compiled and host-tested but not yet verified on ASUS; **pending** = not yet tested; **not ported** = future work; **not available** = platform/hardware unsupported.
 
 | Feature | Status | Notes |
 | --- | :---: | --- |
@@ -81,6 +81,7 @@ Legend: **measured** = verified on ASUS hardware; **built/simulated** = compiled
 | WorkBuddy, Weather and other apps | Needs regression | Photos and wallpaper now pass; remaining third-party/system apps need individual checks |
 | Bluetooth (WCN7850) | Measured | With `x1e-bluetool` installed instead of stock `BlueTool`, the controller reports `State: On` with a valid address, `bluetoothd` opens `/dev/cu.BLTH`, and BLE/Classic discovery finds nearby devices |
 | Sleep/wake, external displays | Pending | Outside the currently confirmed main path |
+| iPhone Mirroring | Not available | Requires Apple silicon or T2/SEP hardware attestation; this port's software KeyStore cannot provide SEP signing keys, remote sessions or attestation, so the app ends at `noCompatiblePhone` ("Unable to Connect to iPhone"); see the [ASUS notes](docs/en/asus-vivobook-s15.md) |
 | Apple Account / App Store sign-in | Measured | The signed local MobileActivation bridge (`x1e-absentd`) is in the default build; interactive Apple Account sign-in succeeded and Find My Mac was enabled locally on ASUS (2026-12-22). The bridge remains local-only, not a SEP bypass; App Store sign-in was also verified; SEP/OIC-backed attestation remains limited and possible App Store display/UI anomalies remain to investigate |
 | USB4 / Thunderbolt, new upstream Metal frontend | USB4 unvalidated; Metal rebuilt and WindowServer-verified on ASUS | Upstream `c0d3d98` source is merged (optional `X1E_USB4=1`, default off); the ASUS GPU bundle was rebuilt from merged NativeMetal/Mesa sources with the AIR compiler pool, pack cache, dynamic threadgroup and A740 blit/UCHE changes (Photos XR cdhash `06095ac6cbd0e662831dfd2cf20f1cae5351aeab`) and loaded by WindowServer on `26B8125`; logged-in Photos/UI and benchmark validation remain pending |
 

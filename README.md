@@ -59,7 +59,7 @@
   <sub>ASUS Vivobook S 15 实机运行 macOS 27：产品名与 Qualcomm CPU 已显示；兼容性“名称”字段暂时保留 MacBook Pro。</sub>
 </p>
 
-标记含义：**实测** = ASUS 真机已验证；**构建/模拟** = 代码和宿主测试通过但尚未在 ASUS 硬件确认；**待验证** = 尚未完成；**未移植** = 需要后续开发。
+标记含义：**实测** = ASUS 真机已验证；**构建/模拟** = 代码和宿主测试通过但尚未在 ASUS 硬件确认；**待验证** = 尚未完成；**未移植** = 需要后续开发；**不可用** = 平台/硬件不支持。
 
 | 功能 | 状态 | 说明 |
 | --- | :---: | --- |
@@ -81,6 +81,7 @@
 | WorkBuddy、天气等应用 | 待回归 | Photos 与壁纸链路已通过；其余第三方/系统应用需逐项复核 |
 | 蓝牙（WCN7850） | 实测 | 安装 `x1e-bluetool` 替代 stock `BlueTool` 后，控制器 `State: On` 且地址有效，`bluetoothd` 打开 `/dev/cu.BLTH`，BLE/Classic 扫描可发现附近设备 |
 | 睡眠/唤醒、外接显示器 | 待验证 | 不在当前已确认的主路径中 |
+| iPhone 镜像 | 不可用 | 需要 Apple silicon 或 T2/SEP 硬件证明；本机软件 KeyStore 无法提供 SEP 签名密钥、远程会话与 attestation，应用最终报 `noCompatiblePhone`（无法连接 iPhone）；详见 [ASUS 说明](docs/zh-CN/asus-vivobook-s15.md) |
 | Apple Account / App Store 登录 | 实测 | 已签名的 `x1e-absentd` 本地 MobileActivation 桥接已进入默认构建；ASUS 上交互式 Apple Account 登录成功并在本机启用查找我的 Mac（2026-12-22）；桥接仍仅限本地、不是 SEP 绕过，App Store 登录也已验证；SEP/OIC 证明仍受限，App Store 可能存在的显示类问题待排查 |
 | USB4 / Thunderbolt、上游新 Metal 前端 | USB4 未验证；Metal 已重建并在 ASUS WindowServer 验证 | 已同步上游 `c0d3d98` 源码（`X1E_USB4=1` 可选、默认关闭）；ASUS GPU bundle 已从合并后的 NativeMetal/Mesa 源码重建，包含 AIR 编译池、pack 缓存、动态 threadgroup 与 A740 blit/UCHE 改动（Photos XR cdhash `06095ac6cbd0e662831dfd2cf20f1cae5351aeab`），并在 `26B8125` 由 WindowServer 加载；已登录会话中的 Photos/UI 与跑分验证仍待完成 |
 
