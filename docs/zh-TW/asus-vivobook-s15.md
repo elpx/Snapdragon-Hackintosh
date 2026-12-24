@@ -326,8 +326,9 @@ NOP、填充陣列或日誌長度調整。
 
 2026-12-25 ASUS 安裝/更新流程納入 PowerLog 與 AppleSMC 樁：針對 Data 卷新裝/重建後重複出現的兩處缺失——`/Library/Preferences/com.apple.powerlogd.plist` 缺少 `SMCMonitorCadence=0` 導致 `PerfPowerServices` 在 `PLSMCMetricsAgent getAllKeys -> SMCGetKeyFromIndex` 空轉，以及缺少 `com.x1e.smc-enable.plist` 導致 `debug.x1e_smc=0`、`powerd` 無法下發 80/75 充電上限——`tools/update.py macos` 新增 `smc-boot`、`smc-enable-plist`、`powerlog-script` 元件，並在真實 Darwin `/` 執行後自動載入 `com.x1e.smc-enable`、寫入 `SMCMonitorCadence=0` 且重新啟動執行中的 `PerfPowerServices`；三語 `install.md` 補充離線安裝需執行 `qemu-apfs-seed-perfpower.sh` 並安裝兩個 SMC 檔案。驗證：`tools/test_update.py` 新增 PowerLog/SMC helper 與元件安裝/回滾測試，Linux Python 3.12 容器完整執行 `test_update: PASS`；第二台 ASUS `asus2-macos`（192.168.10.131，macOS 27.3/26C60）實測同樣缺少 `SMCMonitorCadence`，修復前 `PerfPowerServices` 約 99.9% CPU，寫入 0 並 `kickstart -k` 後降至 0.0%（47s 累計 1.00s CPU），`debug.x1e_tsens max=52.1C`；該機 `debug.x1e_smc=1` 已由 `com.x1e.smc-enable` 生效，但 `/usr/bin/python3` 僅為需安裝 CommandLineTools 的樁，未能直接執行 `tools/update.py`。
 
-## 已知未修問題（2026-12-24）
+## 已知未修問題（2026-12-25）
 
+- **正常使用狀態下自動休眠後 Wi-Fi 斷線（2026-12-25 使用者回報，待重現/補充細節）**：使用者回報正常使用中系統自動進入休眠，隨後 Wi-Fi 斷線；尚未確認是喚醒後一直未自動重連/無網路、Wi-Fi 選單顯示關閉或未關聯，還是睡眠期間即斷線，也缺少發生/喚醒時間、睡眠時長與恢復方式。2026-12-24 部署的鎖屏喚醒自動加入延遲修正（`nw_wifi_defer_scan(1200)` + `Ath12kWifi-wake-scan-settle.patch`）只在短時鎖屏喚醒驗證，長睡韌體重載路徑仍待真實閒置/合蓋睡眠複驗；本次可能是該路徑重現，需擷取 `pmset`/`machdep.x1e_sleep`、p20 `a80211` 日誌與 `airportd`（`WiFiNetworkJoin`、`Wake triggers`、`DeviceAlreadyUnlocked`）確認後再定修正方案。
 - **微信視訊通話相機畫面偏卡（2026-12-24 使用者回報，後續最佳化）**：相機已可正常開啟；目前測得 OV02C10 串流約 `15.05 fps`（5 秒 76 幀）、1280x720 BGRA、`late=0 rearm=0 gap=69 ms`，無掉幀錯誤。後續評估 30 fps sensor 模式、解析度/格式轉換與 CMIO/微信呈現開銷。
 
 - **iCloud 登入後部分內容載入異常（2026-12-24 使用者回報，待補充具體表現）**：使用者尚未指出具體 App/頁面；已蒐集 2026-12-23 23:05 `bird` 兩次當機（`PQLConnection _fullSync`/`BRCAccountSession` 拋 NSException 後 SIGABRT，隨後新程序 `_dispatch_workloop_invoke` PAC_FAIL）與 `accountsd` Notes/CoreData 合併 `objc_msgSend` PAC_FAIL 報告；2026-12-24 開機日誌中 `bird` 有 FileProvider `FP -2001/-2014`、`BRCloudDocsErrorDomain Code=10`，`brctl status` 回傳 Code=141 Access denied。

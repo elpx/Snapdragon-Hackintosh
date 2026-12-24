@@ -334,8 +334,9 @@ Linux 文件系统；这用于故障恢复，不是要求新旧构建地址逐�
 
 2026-12-25 ASUS 安装/更新流程纳入 PowerLog 与 AppleSMC 桩：针对 Data 卷新装/重建后重复出现的两处缺失——`/Library/Preferences/com.apple.powerlogd.plist` 缺少 `SMCMonitorCadence=0` 导致 `PerfPowerServices` 在 `PLSMCMetricsAgent getAllKeys -> SMCGetKeyFromIndex` 自旋，以及缺少 `com.x1e.smc-enable.plist` 导致 `debug.x1e_smc=0`、`powerd` 无法下发 80/75 限充——`tools/update.py macos` 新增 `smc-boot`、`smc-enable-plist`、`powerlog-script` 组件，并在真实 Darwin `/` 执行后自动加载 `com.x1e.smc-enable`、写入 `SMCMonitorCadence=0` 且重启运行中的 `PerfPowerServices`；三语 `install.md` 补充离线安装需运行 `qemu-apfs-seed-perfpower.sh` 并安装两个 SMC 文件。验证：`tools/test_update.py` 新增 PowerLog/SMC helper 与组件安装/回滚测试，Linux Python 3.12 容器完整运行 `test_update: PASS`；第二台 ASUS `asus2-macos`（192.168.10.131，macOS 27.3/26C60）实测同样缺少 `SMCMonitorCadence`，修复前 `PerfPowerServices` 约 99.9% CPU，写入 0 并 `kickstart -k` 后降至 0.0%（47s 累计 1.00s CPU），`debug.x1e_tsens max=52.1C`；该机 `debug.x1e_smc=1` 已由 `com.x1e.smc-enable` 生效，但 `/usr/bin/python3` 仅为需安装 CommandLineTools 的桩，未能直接运行 `tools/update.py`。
 
-## 已知未修问题（2026-12-24）
+## 已知未修问题（2026-12-25）
 
+- **正常使用状态下自动休眠后 Wi-Fi 断开（2026-12-25 用户报告，待复现/补充细节）**：用户报告正常使用中系统自动进入休眠，随后 Wi-Fi 断开；尚未确认是唤醒后一直未自动重连/无网络、Wi-Fi 菜单显示关闭或未关联，还是睡眠期间即断开，也缺少发生/唤醒时间、睡眠时长与恢复方式。2026-12-24 部署的锁屏唤醒自动加入延迟修复（`nw_wifi_defer_scan(1200)` + `Ath12kWifi-wake-scan-settle.patch`）只在短时锁屏唤醒验证，长睡固件重载路径仍待真实空闲/合盖睡眠复验；本次可能是该路径复现，需采集 `pmset`/`machdep.x1e_sleep`、p20 `a80211` 日志与 `airportd`（`WiFiNetworkJoin`、`Wake triggers`、`DeviceAlreadyUnlocked`）确认后再定修复方案。
 - **微信视频通话摄像头画面偏卡（2026-12-24 用户反馈，后续优化）**：摄像头已可正常打开；当前测得 OV02C10 流约 `15.05 fps`（5 秒 76 帧）、1280x720 BGRA、`late=0 rearm=0 gap=69 ms`，无丢帧错误。后续评估 30 fps sensor 模式、分辨率/格式转换和 CMIO/微信呈现开销。
 
 - **iCloud 登录后部分内容加载异常（2026-12-24 用户报告，待补充具体表现）**：用户尚未指明具体 App/页面；已采集 2026-12-23 23:05 `bird` 两次崩溃（`PQLConnection _fullSync`/`BRCAccountSession` 抛 NSException 后 SIGABRT，随后新进程 `_dispatch_workloop_invoke` PAC_FAIL）与 `accountsd` Notes/CoreData 合并 `objc_msgSend` PAC_FAIL 报告；2026-12-24 启动日志中 `bird` 有 FileProvider `FP -2001/-2014`、`BRCloudDocsErrorDomain Code=10`，`brctl status` 返回 Code=141 Access denied。
