@@ -347,6 +347,8 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.bluetool.plist
 sudo launchctl kickstart -k system/com.apple.bluetoothd
 ```
 
+On a live macOS root, `tools/update.py macos --components bluetool,bluetool-plist --execute` (or a full `macos --execute` update that changes these components) now performs the stock-BlueTool disable, `org.x1e.bluetool` restart and `bluetoothd` kickstart steps automatically.
+
 The `x1e-bluetool` replacement is required on ASUS: stock `BlueTool` leaves the controller at `State: Off` / `Address: NULL` even though the kernel driver loaded firmware and exposed `/dev/cu.BLTH`. Verify with `system_profiler SPBluetoothDataType` (`State: On`, non-null `Address`).
 
 ### Display defaults and modes

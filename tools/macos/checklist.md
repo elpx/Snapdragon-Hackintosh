@@ -92,7 +92,7 @@ tail -n 100 /var/log/x1e-dp0.log
 - [ ] 用一台已开启蓝牙的手机搜索这台电脑，或反过来搜索手机
 - [ ] 至少完成一次设备扫描；配对不是本轮必须项
 
-若蓝牙停留在 `State: Off`，先确认已安装 `/usr/local/libexec/x1e-bluetool` 并在 `系统设置 → 通用 → 登录项与扩展` 之外由 launchd 启用 `org.x1e.bluetool`、禁用 `com.apple.BlueTool`。如果仍失败，请保留验证包中的：
+若蓝牙停留在 `State: Off`，先确认已安装 `/usr/local/libexec/x1e-bluetool` 并在 `系统设置 → 通用 → 登录项与扩展` 之外由 launchd 启用 `org.x1e.bluetool`、禁用 `com.apple.BlueTool`；在运行中的 macOS 上执行 `sudo tools/update.py macos --components bluetool,bluetool-plist --execute` 会自动完成禁用 stock BlueTool、重启 `org.x1e.bluetool` 与 `bluetoothd`。注意 stock BlueTool 抢占还会让 `audioaccessoryd` 卡在 CoreBluetooth 初始化，造成合盖唤醒后约 30 秒无声。如果仍失败，请保留验证包中的：
 
 ```text
 bt-x1e-stats.txt

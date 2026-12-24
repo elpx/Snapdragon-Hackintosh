@@ -2229,6 +2229,43 @@ def _maybe_codesign(path: Path, spec: MacComponentSpec, run_codesign: bool) -> N
     )
 
 
+def _activate_bluetool_darwin(macos_root: Path) -> None:
+    """On a live macOS root, make x1e-bluetool own com.apple.BlueTool and restart Bluetooth.
+
+    Stock /usr/sbin/BlueTool leaves the ASUS WCN7850 controller at State: Off; when it wins the
+    com.apple.BlueTool Mach name, x1e-bluetool logs 'listener failed to activate: Operation not
+    permitted', audioaccessoryd can block in CoreBluetooth initialization and fail to ack sleep
+    notifications within the 30 s kernel timeout (which keeps coreaudiod in DarkWakeSilenceBuffers
+    after lid wake).  Only run against a real Darwin root; fake staging roots and Linux tests are
+    intentionally untouched.
+    """
+    if platform.system() != "Darwin" or macos_root != Path("/"):
+        return
+    helper = Path("/usr/local/libexec/x1e-bluetool")
+    plist = Path("/Library/LaunchDaemons/org.x1e.bluetool.plist")
+    if not helper.is_file() or not plist.is_file():
+        return
+
+    def run_launchctl(args: Sequence[str], *, ignore_failure: bool = True) -> subprocess.CompletedProcess:
+        res = subprocess.run(["launchctl", *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if res.returncode != 0 and not ignore_failure:
+            raise UpdateError(f"launchctl {' '.join(args)} failed (exit {res.returncode})")
+        return res
+
+    print("\nActivating x1e-bluetool (disabling stock com.apple.BlueTool)...")
+    run_launchctl(["disable", "system/com.apple.BlueTool"])
+    run_launchctl(["bootout", "system", "/System/Library/LaunchDaemons/com.apple.BlueTool.plist"])
+    run_launchctl(["enable", "system/org.x1e.bluetool"])
+    loaded = run_launchctl(["print", "system/org.x1e.bluetool"]).returncode == 0
+    if not loaded:
+        run_launchctl(["bootstrap", "system", str(plist)], ignore_failure=False)
+    else:
+        run_launchctl(["kickstart", "-k", "system/org.x1e.bluetool"])
+    run_launchctl(["kickstart", "-k", "system/com.apple.bluetoothd"])
+    if run_launchctl(["print", "system/org.x1e.bluetool"]).returncode != 0:
+        print("WARNING: org.x1e.bluetool is not loaded after activation", file=sys.stderr)
+
+
 def update_macos_local(
     macos_root: Path,
     *,
@@ -2278,6 +2315,9 @@ def update_macos_local(
             )
 
         actionable = [row for row in plan_rows if row[1] in ("install", "update")]
+        bt_names = {"bluetool", "bluetool-plist"}
+        bt_selected = bool(wanted & bt_names) if selected is not None else False
+        bt_changed = any(row[0].name in bt_names for row in actionable)
         if not execute:
             print(
                 "\nRead-only macOS userland update plan. Add --execute to apply; "
@@ -2286,6 +2326,8 @@ def update_macos_local(
             return None
 
         if not actionable:
+            if bt_selected:
+                _activate_bluetool_darwin(macos_root)
             print("\nAll built macOS userland components match SHA-256; nothing to write.")
             return None
 
@@ -2361,6 +2403,9 @@ def update_macos_local(
                 if os.geteuid() == 0 and macos_root == Path("/"):
                     subprocess.run(["chown", "root:wheel", str(pub)], check=True)
                 os.chmod(pub, 0o644)
+
+        if bt_changed or bt_selected:
+            _activate_bluetool_darwin(macos_root)
 
         print(f"\nBacked up previous userland snapshot -> {backup_dir}")
         print(f"Updated {len(actionable)} macOS userland component(s) atomically (SHA-256 verified).")

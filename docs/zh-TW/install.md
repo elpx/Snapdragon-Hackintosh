@@ -347,6 +347,8 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/org.x1e.bluetool.plist
 sudo launchctl kickstart -k system/com.apple.bluetoothd
 ```
 
+在執行中的 macOS 根卷上，執行 `tools/update.py macos --components bluetool,bluetool-plist --execute`（或會更新這些元件的完整 `macos --execute`）現在會自動停用 stock `com.apple.BlueTool`、重啟 `org.x1e.bluetool` 並 kickstart `bluetoothd`。
+
 ASUS 必須安裝 `x1e-bluetool` 替代服務：stock `BlueTool` 會讓控制器停在 `State: Off` / `Address: NULL`，即使核心驅動已載入韌體並提供 `/dev/cu.BLTH`。以 `system_profiler SPBluetoothDataType` 確認 `State: On` 且 `Address` 非空。
 
 ### 顯示預設值與模式
