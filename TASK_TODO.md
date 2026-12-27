@@ -1,4 +1,4 @@
-# ASUS Vivobook S15 task TODO (updated 2026-12-25)
+# ASUS Vivobook S15 task TODO (updated 2026-12-27)
 
 > 自验证优先：只把能在本机通过日志/探针/构建结果验证的修复列入执行项；需要用户登录桌面或上游未修复的项目单独标注为阻塞。
 
@@ -128,6 +128,9 @@
   - 现象（用户报告）：正常使用状态下系统自动进入休眠，随后 Wi-Fi 断开；尚未确认是唤醒后一直未自动重连/无网络、Wi-Fi 菜单显示关闭或未关联，还是睡眠期间即断开；也缺少发生/唤醒时间、睡眠时长、是否合盖及解锁或手动重连能否恢复。
   - 关联背景：2026-12-24 部署的锁屏唤醒 Wi-Fi 自动加入延迟修复（`nw_wifi_defer_scan(1200)` + `Ath12kWifi-wake-scan-settle.patch`）目前只在短时锁屏唤醒验证，长睡固件重载路径仍标注待真实空闲/合盖睡眠唤醒复验；本次报告可能属于空闲自动休眠路径，需用日志确认。
   - 待办：复现并记录睡眠/唤醒时间、`pmset` 睡眠原因与时长、唤醒后 `en0`/Wi-Fi 状态及解锁/手动重连是否恢复；采集 p20 日志中 `a80211: power set`/`SCAN_REQUEST`/`-108`/`Hardware restart`/`CRASH_FLUSH` 与 `machdep.x1e_sleep`，以及 `airportd` unified log（`WiFiNetworkJoin`、`Wake triggers after screen is unlocked`/`DeviceAlreadyUnlocked`）和 `debug.x1e_wifi*`（若存在）。若确认是固件恢复后缺少自动加入，再评估 defer 窗口或恢复完成后触发扫描/加入；改动需补宿主测试并按 `docs/*/benchmarks.md` 记录。
+- [ ] **Safari 点击链接偶发无法跳转（2026-12-27 用户报告，根因未知）**
+  - 现象（用户报告）：Safari 链接点击有时“跳转有问题”；典型例子是打开 B 站网页版（bilibili.com）后点击视频无法跳转到视频页。尚未确认是点击完全无任何反应、地址栏变化但内容未加载、新标签页空白，还是仅站内 SPA/JS 路由跳转失败，也未确认其他网站普通链接/新窗口链接是否复现。
+  - 待办：下次复现时记录时间、具体 URL 与链接类型（站内路由、普通导航、`target=_blank`），确认页面是否仍可滚动、键盘 Tab+Enter 能否打开、直接输入视频 URL/刷新能否绕过，以及是否仅 B 站或所有站点复现；同时用 Safari 开发者工具看 Console/Network 是否有 JS 异常或导航请求，采集 `sample Safari`/`spindump`、Safari/WebKit/`WindowServer` unified log 与 `debug.x1e_gpu*`、`X1EPresentLatch`/`X1ESurfFence`/`X1ESwapWait` 计数，以区分 WebKit/JS 路由问题、扩展/内容拦截器干扰，还是导航后渲染/合成或 NativeMetal 交互阻塞（推断，待证据确认）。
 - [ ] **MTLBinaryArchive / renderbox precondition**: upstream NativeMetal main still returns `unsupported`; non-fatal after Weather texture fix.
   - 补充证据（2026-12-24）：ASUS 用户目录下 2026-12-23 23:24–2026-12-24 00:38 共 6 份 `MTLAssetUpgraderD-*.ips`，均为 SIGABRT，栈在 `MTLLoader sliceIDForDevice:legacyDriverVersion:airntDriverVersion:` ← `_MTLBinaryArchive deserializeBinaryArchiveHeader` / `archiveTypeAtURL`，进程镜像包含 `NativeAdrenoMetalV2`；与上游 issue #38 同栈（该 issue 已关闭），属于后台 Metal 二进制归档升级守护进程崩溃，不是前台应用崩溃；当前 boot 未再出现新报告。
   - 根因/已修复并部署（2026-12-24 18:41 验证，详见上方 GPU bundle 条目）：上游 issue #38 结论为 NativeMetal 未实现 `-[MTLDevice targetDeviceArchitecture]`，`MTLLoader sliceIDForDevice` 取到 nil 后断言；PR #56 的 `NativeMetal-x1e-gl-mipmap-targetinfo.patch` 已加入本仓库 `tools/stage4-native-metal/patches/`，同时实现 `targetDeviceArchitecture`（非 Apple 子类型 `0x01000013/0x185`）并让 `-[NMV2Texture canGenerateMipmapLevels]` 返回 NO，改走 blit encoder `generateMipmapsForTexture:` 避免 OpenGL mipmap CPU fallback abort。并已接入 `build-bundle-linux.py`（在 Photos XR 前端补丁之后对生成文件应用，不改动固定前端哈希/Photos 补丁）；离线用当前 f884d7e+v59+compat+weather 生成的 64e7 前端验证补丁可应用；已于 2026-12-24 18:38-18:41 重建、部署到 p19/ESP 并启动验证（见上方条目）；MTLBinaryArchive unsupported/renderbox precondition 仍为上游非致命日志。
