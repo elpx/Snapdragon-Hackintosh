@@ -679,6 +679,33 @@ def test_unixnu_toml_preserves_unknown_entries_custom_default_and_cpus10():
         assert 'default = "macos"' in res_fixed
 
 
+def test_rtc_offset_preserved_in_unixnu_synthesis():
+    """The per-machine x1e-rtc-offset must survive template updates (never revert to the template example)."""
+    template = (
+        'version = 1\n\n'
+        '[[entry]]\nid = "macos"\ntitle = "macOS 27"\ntype = "xnu"\n'
+        'path = "Payloads/kc-x1e.macho"\n'
+        'args = "-v cpus=12 x1e-rtc-offset=1785720245 x1e-wifi-aj=0"\n'
+        'enabled = true\n'
+    )
+    installed = template.replace("x1e-rtc-offset=1785720245", "x1e-rtc-offset=1790744883")
+    merged = MOD.synthesize_unixnu_toml(template, installed, preserve_boot=True, has_prev_kernel=False)
+    assert "x1e-rtc-offset=1790744883" in merged
+    assert "x1e-rtc-offset=1785720245" not in merged
+    assert "cpus=12" in merged
+
+    # Installed value also survives when the updated template has no such key (kept as an extra user arg).
+    template_without = template.replace(" x1e-rtc-offset=1785720245", "")
+    merged_extra = MOD.synthesize_unixnu_toml(
+        template_without,
+        installed,
+        preserve_boot=True,
+        has_prev_kernel=False,
+    )
+    assert "x1e-rtc-offset=1790744883" in merged_extra
+    assert "x1e-rtc-offset=1785720245" not in merged_extra
+
+
 def test_dual_esp_bootnext_partition_and_loader_matching():
     """Verify BootNext matches BOTH target ESP GPT PARTUUID and `\\EFI\\UniXNU\\UniXNU.efi` on dual-ESP setups."""
     esp1 = MOD.EspBlockInfo(
@@ -1104,6 +1131,7 @@ if __name__ == "__main__":
     test_interrupted_kc_adt_update_and_retry()
     test_rollback_from_backup_keeps_other_systems()
     test_unixnu_toml_preserves_unknown_entries_custom_default_and_cpus10()
+    test_rtc_offset_preserved_in_unixnu_synthesis()
     test_dual_esp_bootnext_partition_and_loader_matching()
     test_cross_platform_gpt_backup_parser()
     test_macos_userland_update_and_rollback()

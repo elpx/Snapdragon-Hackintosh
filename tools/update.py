@@ -88,6 +88,7 @@ PER_ENTRY_MACHINE_ARG_KEYS = frozenset(
         "x1e-cdsp-fw",
         "x1e-usb4",
         "x1e-gpu-raw",
+        "x1e-rtc-offset",
     )
 )
 MACOS_BACKUP_BASE_REL = "Library/Application Support/X1EUpdate/backups"
