@@ -1,0 +1,30 @@
+name: ai-pr
+
+on:
+  push:
+    branches: ['ai/**']
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Open draft PR if none exists
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head="${GITHUB_REF_NAME}"
+          existing=$(gh pr list --base dev/27.3 --head "$head" --state open \
+            --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already exists"
+            exit 0
+          fi
+          gh pr create --draft --base dev/27.3 --head "$head" \
+            --title "AI: ${head}" \
+            --body "由 AI 提交，请审查验证后合并。"
