@@ -6162,7 +6162,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/emitter.cpp nm-src/cpp/pm4-a740/src/e
 +// X1E_WS_GMEM_LIVE_TOGGLE: 2-second cached runtime mode from /Library/GPUBundles/x1e_ws_gmem_mode
 +} // anonymous namespace
 +// 0 = baseline, 1 = keep FB-fetch in GMEM, 2 = keep ALL 1x & FB-fetch in GMEM, 3 = prefer SYSMEM 1x
-+static std::atomic<uint32_t> g_x1e_trackA_flags{63u};
++static std::atomic<uint32_t> g_x1e_trackA_flags{61u}; // T2 (0x02) disabled: 3D RB clear caused gray screen bars
 +uint32_t x1e_ws_gmem_live_mode_impl() {
 +    static std::atomic<uint64_t> sLastNs{0ULL};
 +    // X1E_6LAYER_DEFAULT_MODE5: SYSMEM 1x turbo + lightweight barriers (validated 21/21 pixel_regression PASS)
@@ -6181,7 +6181,7 @@ diff --color -ruN nm-base/cpp/pm4-a740/src/emitter.cpp nm-src/cpp/pm4-a740/src/e
 +        }
 +        sMode.store(m, std::memory_order_relaxed);
 +        // X1E_TRACKA_FLAGS: 2s hot-toggleable bitmask from /Library/GPUBundles/x1e_ws_trackA_flags
-+        uint32_t tf = 63u;
++        uint32_t tf = 61u; // Default 61 = Track A all except T2 3D RB clear
 +        if (FILE *tfp = std::fopen("/Library/GPUBundles/x1e_ws_trackA_flags", "rb")) {
 +            char buf[32] = {};
 +            if (std::fgets(buf, sizeof(buf), tfp)) {
