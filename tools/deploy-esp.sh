@@ -2,7 +2,7 @@
 # Copy UniXNU + DarwinBoot + the kernel collection onto the ESP from Linux on the Yoga, and arm a one-shot BootNext.
 # It never touches BootOrder, firmware partitions, or files outside <ESP>/EFI/UniXNU/ (which it backs up first).
 #
-#   sudo tools/deploy-esp.sh [--esp /boot] [--no-bootnext] [--kc-profile legacy|26C60|26C60-control] [--config FILE]
+#   sudo tools/deploy-esp.sh [--esp /boot] [--no-bootnext] [--kc-profile legacy|26C60|26C60-control] [--config FILE] [--rtc-offset N]
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EFI_OUT="$ROOT/build/efi"
@@ -10,6 +10,7 @@ KC_OUT="$EFI_OUT"
 ESP=""
 BOOTNEXT=1
 TOML_OVERRIDE=""
+RTC_OFFSET=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --kc-profile)
@@ -21,6 +22,7 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --esp) ESP="$2"; shift 2 ;;
     --config) TOML_OVERRIDE="$2"; shift 2 ;;
+    --rtc-offset) RTC_OFFSET="$2"; shift 2 ;;
     --no-bootnext) BOOTNEXT=0; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -76,9 +78,26 @@ case "$MACHINE" in
 esac
 [ -z "$TOML_OVERRIDE" ] || TOML="$TOML_OVERRIDE"
 [ -s "$TOML" ] || { echo "missing menu config: $TOML" >&2; exit 1; }
-python3 "$ROOT/tools/check-unixnu-cmdline.py" "$TOML"
+TMP_TOML=""
+cleanup() { [ -z "$TMP_TOML" ] || rm -f "$TMP_TOML"; }
+trap cleanup EXIT
+INSTALL_TOML="$TOML"
+if grep -q 'x1e-rtc-offset=' "$TOML"; then
+  TMP_TOML="$(mktemp "${TMPDIR:-/tmp}/x1e-unixnu.XXXXXX.toml")"
+  if [ -n "$RTC_OFFSET" ]; then
+    RTC_CMD=(python3 "$ROOT/tools/uefi-rtc-offset.py" --offset "$RTC_OFFSET" --toml "$TOML" --output "$TMP_TOML")
+  else
+    RTC_CMD=(python3 "$ROOT/tools/uefi-rtc-offset.py" --toml "$TOML" --output "$TMP_TOML")
+  fi
+  if ! "${RTC_CMD[@]}"; then
+    echo "deploy-esp: failed to determine this machine's x1e-rtc-offset; run on the target UEFI Linux host, or pass --rtc-offset <value from tools/uefi-rtc-offset.py>" >&2
+    exit 1
+  fi
+  INSTALL_TOML="$TMP_TOML"
+fi
+python3 "$ROOT/tools/check-unixnu-cmdline.py" "$INSTALL_TOML"
 echo "machine $MACHINE: installing $(basename "$TOML")"
-install -m 644 "$TOML" "$DST/unixnu.toml"
+install -m 644 "$INSTALL_TOML" "$DST/unixnu.toml"
 sync
 for i in "${!sources[@]}"; do
   src_hash=$(sha256sum < "${sources[i]}")

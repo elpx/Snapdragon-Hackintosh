@@ -4,18 +4,20 @@
 # BootOrder.  Repository policy is to use one-shot BootNext; changing BootOrder
 # is an explicit opt-in with --bootorder-first.
 #
-# Usage: sudo tools/install-nvme-esp.sh [--esp /boot/efi] [--bootorder-first]
+# Usage: sudo tools/install-nvme-esp.sh [--esp /boot/efi] [--bootorder-first] [--rtc-offset N]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 EFI_OUT="$ROOT/build/efi"
 ESP="/boot/efi"
 BOOTORDER_FIRST=0
+RTC_OFFSET=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --esp) ESP="$2"; shift 2 ;;
     --bootorder-first) BOOTORDER_FIRST=1; shift ;;
     --no-bootorder-first) BOOTORDER_FIRST=0; shift ;;
+    --rtc-offset) RTC_OFFSET="$2"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -29,7 +31,21 @@ case "$SRC_DEV" in
   *) echo "refusing non-NVMe ESP: $SRC_DEV" >&2; exit 1 ;;
 esac
 
-CONFIG="$ROOT/config/unixnu-asus-vivobook-s15-nvme.toml"
+TEMPLATE="$ROOT/config/unixnu-asus-vivobook-s15-nvme.toml"
+TMP_CONFIG=""
+cleanup() { [ -z "$TMP_CONFIG" ] || rm -f "$TMP_CONFIG"; }
+trap cleanup EXIT
+TMP_CONFIG="$(mktemp "${TMPDIR:-/tmp}/x1e-unixnu.XXXXXX.toml")"
+if [ -n "$RTC_OFFSET" ]; then
+  RTC_CMD=(python3 "$ROOT/tools/uefi-rtc-offset.py" --offset "$RTC_OFFSET" --toml "$TEMPLATE" --output "$TMP_CONFIG")
+else
+  RTC_CMD=(python3 "$ROOT/tools/uefi-rtc-offset.py" --toml "$TEMPLATE" --output "$TMP_CONFIG")
+fi
+if ! "${RTC_CMD[@]}"; then
+  echo "install-nvme-esp: failed to determine this machine's x1e-rtc-offset; run on the target UEFI Linux host, or pass --rtc-offset <value from tools/uefi-rtc-offset.py>" >&2
+  exit 1
+fi
+CONFIG="$TMP_CONFIG"
 python3 "$ROOT/tools/check-unixnu-cmdline.py" "$CONFIG"
 PAYLOADS=(
   kc-x1e.macho

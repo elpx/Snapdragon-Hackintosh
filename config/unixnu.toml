@@ -1,5 +1,8 @@
 # Upstream Lenovo Yoga Slim 7x reference boot menu. The ASUS Vivobook S 15
 # fork uses unixnu-asus-vivobook-s15*.toml; deploy-esp.sh selects by X1E_MACHINE.
+# x1e-wifi-aj=0 keeps macOS airportd authoritative for joins/leaves; set 2
+# only for a join.txt-only headless/lab machine (mode 2 ignores airportd leave
+# requests until the menu joins a network or Wi-Fi is switched off).
 version = 1
 
 [boot]

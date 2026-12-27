@@ -289,6 +289,10 @@ The script backs up the previous `EFI/UniXNU/`, verifies SHA-256 and preserves e
 sudo efibootmgr --bootnext <four-digit UniXNU entry>
 ```
 
+Before installing `unixnu.toml`, the script calls `tools/uefi-rtc-offset.py` to replace the template's `x1e-rtc-offset` example with this machine's UEFI `RTCInfo` offset (`offset_gps + 315964800`). This offset is board-specific (the two ASUS units measured here differ by about 58 days) and must not be copied from the template. If `RTCInfo` cannot be read (for example when not booted in UEFI mode), the script exits with an error; pass `--rtc-offset <value>` to override. Print this machine's value manually with `python3 tools/uefi-rtc-offset.py`. `tools/deploy-esp.sh` performs the same replacement for templates containing `x1e-rtc-offset` and also accepts `--rtc-offset`; `tools/update.py esp` preserves the installed value.
+
+`x1e-wifi-aj=0` keeps macOS `airportd` responsible for joining and leaving networks. Set `x1e-wifi-aj=2` only on a `join.txt`-only headless/lab machine: mode 2 keeps the board-join network and ignores `airportd` leave requests until the menu joins a network or Wi-Fi is switched off.
+
 On reboot:
 
 1. Entry 1, **macOS 27 (native GPU)**, is the currently hardware-verified target.
