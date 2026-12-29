@@ -47,12 +47,15 @@ if [ ! -d src ]; then
 fi
 
 # Keep an old source directory intact if it lacks the paired API changes, weather mips or one of the fixes.
-# Checked as one stream because a fix may change a line that compat added.
-if ! cat "$WORK/patches/NativeMetal-x1e-compat.patch" "$WORK/patches/NativeMetal-x1e-weather-depth-mips.patch" \
-    "$WORK/patches/"NativeMetal-x1e-fix-*.patch | git -C src apply -R --check; then
-  echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
-  exit 1
-fi
+# Check each patch independently so the test does not depend on reverse-apply order.
+for check_patch in "$WORK/patches/NativeMetal-x1e-compat.patch" \
+                   "$WORK/patches/NativeMetal-x1e-weather-depth-mips.patch" \
+                   "$WORK/patches/"NativeMetal-x1e-fix-*.patch; do
+  if ! git -C src apply -R --check "$check_patch"; then
+    echo "Source tree needs a refresh. Save any local changes before preparing again with --force." >&2
+    exit 1
+  fi
+done
 
 if [ ! -d mesa ]; then
   git clone -q --filter=blob:none https://gitlab.freedesktop.org/mesa/mesa.git mesa
