@@ -1197,6 +1197,15 @@ void ethAttach()
 // WifiNet.cpp autoJoin. Without the file, or without a supplicant on the socket, nothing is joined.
 char gJoinSsid[33] = {}, gJoinPsk[65] = {};
 size_t gJoinSsidLen = 0, gJoinPskLen = 0;
+static uint32_t gBoardJoinEpoch = 0u;
+
+/* Called by Apple80211 kPower(on): a fresh radio power session gets a fresh bounded
+ * board-join retry budget. Without this, a sleep/wake power cycle could permanently
+ * exhaust joinRounds and leave a join.txt-only machine offline. */
+extern "C" void x1e_wifi_board_join_resume(void)
+{
+    __atomic_add_fetch(&gBoardJoinEpoch, 1u, __ATOMIC_RELEASE);
+}
 void joinLoad()
 {
     const uint8_t *f = nullptr;
@@ -1434,6 +1443,7 @@ void worker(void *, wait_result_t)
     joinLoad();
     uint64_t nextScan = pNowMs() + 3000, nextReport = pNowMs() + 5000, nextStats = pNowMs() + 2000, nextJoin = 0;
     unsigned scans = 0, joinRounds = 0;
+    uint32_t joinEpoch = __atomic_load_n(&gBoardJoinEpoch, __ATOMIC_ACQUIRE);
     bool radioOn = false, sawSupplicant = false, awdlRadioSynced = false;
     uint32_t lastState = 0xffffffffu;
     uint64_t sliceStarted = nowNs(), windowStarted = sliceStarted;
@@ -1472,6 +1482,8 @@ void worker(void *, wait_result_t)
         if (st.state != lastState) {
             xlog("station state %u -> %u (result %d)\n", lastState, st.state, st.result);
             lastState = st.state;
+            if (st.state == NW_STA_UP)
+                joinRounds = 0;   // a later link loss starts with a fresh bounded budget
         }
         if (gEthAttached && !gEthAddressSet && (st.mac[0] | st.mac[1] | st.mac[2] | st.mac[3] | st.mac[4] | st.mac[5])) {
             gEth.address(st.mac);
@@ -1523,8 +1535,17 @@ void worker(void *, wait_result_t)
                 nextScan = now + 25000;
             }
         }
+        const uint32_t boardEpoch = __atomic_load_n(&gBoardJoinEpoch, __ATOMIC_ACQUIRE);
+        if (boardEpoch != joinEpoch) {
+            joinEpoch = boardEpoch;
+            if (gJoinSsidLen && x1e_a80211_board_join_allowed()) {
+                joinRounds = 0;
+                nextJoin = now + 1500;   // let nw_wifi_defer_scan(1200) wake recovery settle
+                xlog("board join: retry budget reset for new radio power session\n");
+            }
+        }
         if (gJoinSsidLen && radioOn && supplicant && now >= nextJoin && joinRounds < 6u && x1e_a80211_board_join_allowed()) {
-            nextJoin = now + (joinRounds < 40 ? 5000 : 30000);
+            nextJoin = now + 5000;
             if (st.state == NW_STA_UP || st.state >= NW_STA_AUTH) {
                 // joined or joining: the supplicant owns it (a join times out after 30 s in the module)
             } else {

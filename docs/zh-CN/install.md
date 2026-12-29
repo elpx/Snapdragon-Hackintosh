@@ -289,6 +289,10 @@ sudo tools/install-nvme-esp.sh
 sudo efibootmgr --bootnext <UniXNU 对应的四位编号>
 ```
 
+安装 `unixnu.toml` 前，脚本会调用 `tools/uefi-rtc-offset.py`，把模板里的 `x1e-rtc-offset` 示例值替换为**本机** UEFI `RTCInfo` 的偏移（`offset_gps + 315964800`）。这个值每台机器不同（实测两台 ASUS 相差约 58 天），不能直接照抄模板；如果 `RTCInfo` 读不到（例如不是在 UEFI 模式下启动），脚本会报错退出，可用 `--rtc-offset <值>` 显式指定。手动查看本机值：`python3 tools/uefi-rtc-offset.py`。`tools/deploy-esp.sh` 对含 `x1e-rtc-offset` 的模板做同样替换并支持 `--rtc-offset`；`tools/update.py esp` 更新时会保留已安装的本机值。
+
+`x1e-wifi-aj=0` 让 macOS `airportd` 负责网络的加入和离开。只有仅靠 `join.txt` 保底连接的无头/实验室机器才设 `x1e-wifi-aj=2`：模式 2 会保持板级连接并忽略 `airportd` 的 leave 请求，直到用户在菜单选择网络或关闭 Wi-Fi。
+
 重启后：
 
 1. 第 1 项 **macOS 27 (native GPU)** 是当前已实机验证的目标路径。

@@ -1,6 +1,13 @@
 # UniXNU boot menu installed on the ASUS Vivobook S 15 internal NVMe ESP.
 # Unlike the USB configuration, this one also chainloads the Ubuntu and
 # Windows bootloaders that already live on the same internal ESP.
+# The x1e-rtc-offset values below are template examples from one ASUS board.
+# tools/deploy-esp.sh and tools/install-nvme-esp.sh replace them with this
+# machine's UEFI RTCInfo offset (tools/uefi-rtc-offset.py) at install time;
+# pass --rtc-offset <value> to override if RTCInfo cannot be read.
+# x1e-wifi-aj=0 keeps macOS airportd authoritative for joins/leaves; set 2
+# only for a join.txt-only headless/lab machine (mode 2 ignores airportd leave
+# requests until the menu joins a network or Wi-Fi is switched off).
 version = 1
 
 [boot]

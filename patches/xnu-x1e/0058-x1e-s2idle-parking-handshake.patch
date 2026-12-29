@@ -1,0 +1,230 @@
+--- i/osfmk/arm64/x1e_s2idle.c
++++ w/osfmk/arm64/x1e_s2idle.c
+@@ -116,6 +116,7 @@
+ 
+ static thread_t x1e_park_threads[MAX_CPUS];
+ static uint32_t x1e_park_want = 0u;
++static _Atomic uint32_t x1e_park_ready = 0u;   /* park thread is bound and running on its CPU */
+ static _Atomic uint32_t x1e_parked = 0u;
+ static _Atomic uint32_t x1e_frozen_ack = 0u;
+ static _Atomic uint32_t x1e_park_gen = 0u;
+@@ -492,22 +493,56 @@
+ static void
+ x1e_park_main(void *arg, wait_result_t wr __unused)
+ {
+-	int cpu = (int)(uintptr_t)arg;
+-	uint32_t seen = 0u;
+-	thread_bind(cpu_to_processor(cpu));
+-	for (;;) {
+-		uint32_t gen = os_atomic_load(&x1e_park_gen, acquire);
+-		if (gen != seen) {
+-			if (cpu_number() == cpu) {
+-				seen = gen;
+-				if ((x1e_park_want & (1u << cpu)) != 0u) {
+-					x1e_park_here(cpu);
+-				}
+-				continue;
+-			}
+-			/* Wait until the scheduler migrates us to the bound CPU. */
++	const uint32_t cpu = (uint32_t)(uintptr_t)arg;
++	const uint32_t bit = 1u << cpu;
++	processor_t target = PROCESSOR_NULL;
++
++	/*
++	 * A park thread created while its processor is not yet available must not bind to
++	 * PROCESSOR_NULL (which silently leaves it unbound and makes it miss its CPU). Wait
++	 * for the processor to exist, then bind and perform the explicit block that XNU's
++	 * thread_bind() documentation requires to migrate this thread to its target CPU.
++	 */
++	while ((target = cpu_to_processor((int)cpu)) == PROCESSOR_NULL) {
++		assert_wait_timeout((event_t)&x1e_park_gen, THREAD_UNINT,
++		    10u, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	thread_bind(target);
++	thread_block(THREAD_CONTINUE_NULL);
++
++	/* Verify the migration; retry with bounded waits instead of losing the current generation. */
++	for (int attempt = 0; cpu_number() != (int)cpu && attempt < 100; attempt++) {
++		target = cpu_to_processor((int)cpu);
++		if (target != PROCESSOR_NULL)
++			thread_bind(target);
++		assert_wait_timeout((event_t)&x1e_park_gen, THREAD_UNINT,
++		    1u, NSEC_PER_MSEC);
++		thread_block(THREAD_CONTINUE_NULL);
++	}
++	if (cpu_number() != (int)cpu) {
++		/* Never claim readiness for a thread that is not on its CPU; the suspend path
++		 * will abort before touching the hardware and report this CPU as not ready. */
++		printf("[x1e-sleep] park thread for CPU %u could not bind (running on CPU %d)\n",
++		    cpu, cpu_number());
++		for (;;) {
+ 			assert_wait((event_t)&x1e_park_gen, THREAD_UNINT);
+ 			thread_block(THREAD_CONTINUE_NULL);
++		}
++	}
++
++	/* Publish readiness only after the thread is known to be on its target CPU. The
++	 * generation snapshot is taken before ready: the suspending CPU only increments
++	 * x1e_park_gen after every ready bit is visible, so this thread cannot miss it. */
++	uint32_t seen = os_atomic_load(&x1e_park_gen, acquire);
++	os_atomic_or(&x1e_park_ready, bit, release);
++
++	for (;;) {
++		const uint32_t gen = os_atomic_load(&x1e_park_gen, acquire);
++		if (gen != seen) {
++			seen = gen;
++			if ((x1e_park_want & bit) != 0u)
++				x1e_park_here((int)cpu);
+ 			continue;
+ 		}
+ 		assert_wait((event_t)&x1e_park_gen, THREAD_UNINT);
+@@ -519,15 +554,32 @@
+ 	}
+ }
+ 
++static uint32_t
++x1e_park_online_mask(int boot)
++{
++	uint32_t mask = 0u;
++	const int max_cpu = ml_get_max_cpu_number();
++	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
++		if (cpu == boot)
++			continue;
++		processor_t processor = cpu_to_processor(cpu);
++		if (cpu_datap(cpu) != NULL && processor != PROCESSOR_NULL &&
++		    processor->state != PROCESSOR_OFF_LINE)
++			mask |= 1u << cpu;
++	}
++	return mask;
++}
++
+ static void
+ x1e_park_setup(void)
+ {
+-	int boot = ml_get_boot_cpu_number();
+-	int max_cpu = ml_get_max_cpu_number();
++	const int boot = ml_get_boot_cpu_number();
++	const int max_cpu = ml_get_max_cpu_number();
+ 	for (int cpu = 0; cpu <= max_cpu && cpu < MAX_CPUS; cpu++) {
+-		if (cpu == boot || x1e_park_threads[cpu] != THREAD_NULL || cpu_datap(cpu) == NULL) {
++		if (cpu == boot || x1e_park_threads[cpu] != THREAD_NULL)
++			continue;
++		if (cpu_datap(cpu) == NULL || cpu_to_processor(cpu) == PROCESSOR_NULL)
+ 			continue;
+-		}
+ 		thread_t t = THREAD_NULL;
+ 		if (kernel_thread_start_priority(x1e_park_main, (void *)(uintptr_t)cpu, MAXPRI_KERNEL, &t) == KERN_SUCCESS) {
+ 			thread_set_thread_name(t, "x1e-sleep-park");
+@@ -696,43 +748,59 @@
+ 	x1e_sleep_klog_flush();
+ 	x1e_gwdt_arm_for_sleep();
+ 
+-	/* 1. Park secondary CPUs */
+-	uint32_t want = 0u;
+-	for (int cpu = 0; cpu < MAX_CPUS; cpu++) {
+-		if (cpu != boot && x1e_park_threads[cpu] != THREAD_NULL &&
+-		    cpu_to_processor(cpu) != PROCESSOR_NULL &&
+-		    cpu_to_processor(cpu)->state != PROCESSOR_OFF_LINE) {
+-			want |= (1u << cpu);
+-		}
+-	}
+-	x1e_park_release = 0u;
+-	x1e_park_frozen = 0u;
+-	x1e_park_want = want;
+-	os_atomic_store(&x1e_parked, 0u, relaxed);
+-	os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
+-	os_atomic_inc(&x1e_park_gen, release);
+-	thread_wakeup((event_t)&x1e_park_gen);
+-	x1e_park_signal(want);
+-
++	/* 1. Park secondary CPUs. Every online secondary CPU must have a park thread
++	 * already bound to that CPU; never silently skip an online CPU. */
++	const uint32_t want = x1e_park_online_mask(boot);
+ 	const char *abort_why = NULL;
+ 	uint32_t missing = 0u;
+ 	uint64_t deadline = 0ULL;
+ 	uint64_t nudge = 0ULL;
+-	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+-	clock_interval_to_deadline(100, NSEC_PER_MSEC, &nudge);
+-	while ((os_atomic_load(&x1e_parked, acquire) & want) != want) {
+-		uint64_t now = mach_absolute_time();
+-		if (now > deadline) {
+-			missing = want & ~os_atomic_load(&x1e_parked, acquire);
+-			abort_why = "park timeout";
++	uint64_t ready_deadline = 0ULL;
++
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &ready_deadline);
++	clock_interval_to_deadline(25, NSEC_PER_MSEC, &nudge);
++	while ((os_atomic_load(&x1e_park_ready, acquire) & want) != want) {
++		const uint64_t now = mach_absolute_time();
++		if (now > ready_deadline) {
++			missing = want & ~os_atomic_load(&x1e_park_ready, acquire);
++			abort_why = "park thread not ready";
+ 			break;
+ 		}
+ 		if (now > nudge) {
+-			thread_wakeup((event_t)&x1e_park_gen);
+ 			x1e_park_signal(want);
+-			clock_interval_to_deadline(100, NSEC_PER_MSEC, &nudge);
++			clock_interval_to_deadline(25, NSEC_PER_MSEC, &nudge);
++		}
++		delay(5);
++	}
++
++	if (abort_why == NULL) {
++		x1e_park_release = 0u;
++		x1e_park_frozen = 0u;
++		x1e_park_want = want;
++		os_atomic_store(&x1e_parked, 0u, relaxed);
++		os_atomic_store(&x1e_frozen_ack, 0u, relaxed);
++		os_atomic_inc(&x1e_park_gen, release);
++		thread_wakeup((event_t)&x1e_park_gen);
++		x1e_park_signal(want);
++
++		/* A complete park normally takes a few milliseconds; abort well before the
++		 * scheduler's 1 s fixed-priority fail-safe can fire on the already parked CPUs. */
++		clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
++		clock_interval_to_deadline(25, NSEC_PER_MSEC, &nudge);
++		while ((os_atomic_load(&x1e_parked, acquire) & want) != want) {
++			const uint64_t now = mach_absolute_time();
++			if (now > deadline) {
++				missing = want & ~os_atomic_load(&x1e_parked, acquire);
++				abort_why = "park timeout";
++				break;
++			}
++			if (now > nudge) {
++				thread_wakeup((event_t)&x1e_park_gen);
++				x1e_park_signal(want);
++				clock_interval_to_deadline(25, NSEC_PER_MSEC, &nudge);
++			}
++			delay(5);
+ 		}
+-		delay(50);
+ 	}
+ 
+ 	/* 2. Freeze interrupts on boot CPU and handshake secondary CPUs */
+@@ -754,6 +822,7 @@
+ 	if (abort_why != NULL) {
+ 		x1e_park_frozen = 0u;
+ 		x1e_park_release = 1u;
++		x1e_park_want = 0u;
+ 		x1e_park_signal(want);
+ 		x1e_masked_forget();
+ #if SCHED_HYGIENE_DEBUG
+@@ -767,6 +836,7 @@
+ 		x1e_sleep_aborts++;
+ 		x1e_sleep_last_reason_val = X1E_WAKE_ABORTED;
+ 		printf("[x1e-sleep] suspend %u ABORTED: cpus=%#x (%s)\n", n, missing, abort_why);
++		x1e_sleep_klog_flush();
+ 		thread_bind(prev);
+ 		thread_block(THREAD_CONTINUE_NULL);
+ 		x1e_gwdt_start_wake_escort();
+@@ -809,6 +879,7 @@
+ 
+ 	/* 5. Release parked secondary CPUs */
+ 	x1e_park_frozen = 0u;
++	x1e_park_want = 0u;
+ 	x1e_park_release = 1u;
+ 	__builtin_arm_dsb(DSB_ISH);
+ 	__builtin_arm_sev();
