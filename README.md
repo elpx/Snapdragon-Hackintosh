@@ -83,6 +83,7 @@
 | 睡眠/唤醒、外接显示器 | 待验证 | 不在当前已确认的主路径中 |
 | iPhone 镜像 | 不可用 | 需要 Apple silicon 或 T2/SEP 硬件证明；本机软件 KeyStore 无法提供 SEP 签名密钥、远程会话与 attestation，应用最终报 `noCompatiblePhone`（无法连接 iPhone）；详见 [ASUS 说明](docs/zh-CN/asus-vivobook-s15.md) |
 | Apple Account / App Store 登录 | 实测 | 已签名的 `x1e-absentd` 本地 MobileActivation 桥接已进入默认构建；ASUS 上交互式 Apple Account 登录成功并在本机启用查找我的 Mac（2026-12-22）；桥接仍仅限本地、不是 SEP 绕过，App Store 登录也已验证；SEP/OIC 证明仍受限，App Store 可能存在的显示类问题待排查 |
+| App Store iOS/iPadOS 应用 | 待验证 | 社区实测可下载安装，启动阶段因 FairPlay `-42004` 失败（尚未验证可用，跟踪在 [#19](https://github.com/sqlsec/Snapdragon-Hackintosh/issues/19)） |
 | USB4 / Thunderbolt、上游新 Metal 前端 | USB4 未验证；Metal 已重建并在 ASUS WindowServer 验证 | 已同步上游 `c0d3d98` 源码（`X1E_USB4=1` 可选、默认关闭）；ASUS GPU bundle 已从合并后的 NativeMetal/Mesa 源码重建，包含 AIR 编译池、pack 缓存、动态 threadgroup 与 A740 blit/UCHE 改动（Photos XR cdhash `06095ac6cbd0e662831dfd2cf20f1cae5351aeab`），并在 `26B8125` 由 WindowServer 加载；已登录会话中的 Photos/UI 与跑分验证仍待完成 |
 
 > [!NOTE]
