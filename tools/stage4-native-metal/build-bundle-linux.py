@@ -36,7 +36,7 @@ CLANGXX = LLVM_BIN / "clang++"
 # upstream AIR compiler pool / pack cache / threadgroup / A740 changes.
 # Pinning it keeps the Photos patch fail-closed.
 FRONTEND_BASE_SHA256 = (
-    "77510bcda14448f3c557326f7edcacb9fe80399c02d910f88646f695d4d2c08d"
+    "caf844bf09ed9e04b801026d4201f5a347a7a994f93e3d62b8df3c04ac3e96db"
 )
 
 HEADERS = (

@@ -11,6 +11,7 @@ MAC_HOST="${MAC_HOST:-mac-builder}"  # SSH alias of a Mac (Apple Silicon or Inte
 mkdir -p "$OUT_LOCAL"
 
 scp -q "$ROOT/tools/stage4-native-metal/"{rust-pac-rewrite.py,prepare-air-sources.py,prepare-pm4-sources.py,prepare-frontend.py,X1EAirDigest.hpp,X1EMetalPackCache.hpp,X1EAirCompilerPool.hpp,X1ENpuOffload.hpp,X1EMpsGraphNpuCompiler.hpp,X1EMpsGraphNpuProfile.hpp,X1ESurfaceFence.hpp,X1EThreadgroup.hpp,X1EMipWrite.hpp,X1EFreeWakeup.hpp,LICENSE.NativeMetal} "$MAC_HOST":~/x1e-native-metal/
+scp -q "$ROOT/tools/stage4-native-metal/patches/NativeMetal-x1e-gl-mipmap-targetinfo.patch" "$MAC_HOST":~/x1e-native-metal/gl-mipmap-targetinfo.patch
 case "${X1E_PHOTOS_XR_TRACE:-0}" in
   0|1) ;;
   *) echo "X1E_PHOTOS_XR_TRACE must be 0 or 1" >&2; exit 2 ;;
@@ -69,6 +70,36 @@ if [ "${X1E_PHOTOS_XR:-0}" = 1 ]; then
   (cd "$OBJ" && git apply --check "$WORK/photos/frontend.patch" && git apply "$WORK/photos/frontend.patch")
   PHOTOS_LDFLAGS=(-framework CoreGraphics -framework CoreVideo)
 fi
+
+echo "==> Applying ASUS gl-mipmap/targetinfo overlay..."
+python3 - "$WORK/gl-mipmap-targetinfo.patch" "$OBJ/NativeAdrenoMetalV2.mm" <<'PY'
+import pathlib
+import subprocess
+import sys
+
+patch_text = pathlib.Path(sys.argv[1]).read_text()
+frontend = pathlib.Path(sys.argv[2])
+if "nm_v2_target_device_architecture" not in frontend.read_text():
+    marker = "diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
+    start = patch_text.index(marker)
+    end = patch_text.find("\ndiff --git ", start + len(marker))
+    section = patch_text[start:(end + 1 if end >= 0 else None)]
+    section = section.replace(
+        "a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", "NativeAdrenoMetalV2.mm"
+    )
+    section = section.replace(
+        "b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm", "NativeAdrenoMetalV2.mm"
+    )
+    subprocess.run(
+        ["patch", "-p0", "--batch", "--forward"],
+        cwd=frontend.parent,
+        input=section,
+        text=True,
+        check=True,
+    )
+    if "nm_v2_target_device_architecture" not in frontend.read_text():
+        raise SystemExit("supplemental Metal patch did not add targetDeviceArchitecture")
+PY
 compile_pids=()
 AIR_FLAGS=(
   "${COMMON_FLAGS[@]}"
