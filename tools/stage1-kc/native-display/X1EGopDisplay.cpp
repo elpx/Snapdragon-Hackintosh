@@ -579,6 +579,7 @@ private:
     uint32_t adrenoFreqMHz();
     void adrenoScanMark(uint64_t pa, uint32_t mode);
     bool adrenoWaitFence(uint64_t fence, uint64_t timeoutNs = 15000000ULL, uint32_t *outWaitUs = nullptr);
+    IOReturn adrenoWaitTurnipSurface(IOSurface *surface, uint64_t timeoutNs, uint32_t *outWaitUs = nullptr);
     bool adrenoQuerySurfaceFence(uint64_t firstPa, x1e_gpu::X1ESurfaceFenceReply *out);
     bool adrenoLookupScanoutUbwc(uint32_t sid, x1e_gpu::X1EScanoutUbwcLookup *out);
     void adrenoSetScanoutUbwc(bool enabled);
@@ -5720,6 +5721,32 @@ bool XnuDisplay::adrenoWaitFence(uint64_t fence, uint64_t timeoutNs, uint32_t *o
     return ret == kIOReturnSuccess;
 }
 
+IOReturn XnuDisplay::adrenoWaitTurnipSurface(IOSurface *surface, uint64_t timeoutNs, uint32_t *outWaitUs)
+{
+    if (!surface || !fAdrenoSvc)
+        return kIOReturnUnsupported;
+    const uint64_t begin = mach_absolute_time();
+    const IOReturn ret = fAdrenoSvc->callPlatformFunction("X1EGpuWaitSurface", false,
+                                                          surface,
+                                                          reinterpret_cast<void *>(static_cast<uintptr_t>(timeoutNs)),
+                                                          nullptr, nullptr);
+    if (ret == kIOReturnUnsupported)
+        return ret;
+    uint64_t took = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &took);
+    if (outWaitUs)
+        *outWaitUs += static_cast<uint32_t>(took / 1000ULL);
+    if (took > 20000ULL) {
+        fGpuWaits++;
+        fGpuWaitNs += took;
+        if (took > fGpuWaitMaxNs)
+            fGpuWaitMaxNs = took;
+        if (ret != kIOReturnSuccess)
+            fGpuLate++;
+    }
+    return ret;
+}
+
 bool XnuDisplay::adrenoQuerySurfaceFence(uint64_t firstPa, x1e_gpu::X1ESurfaceFenceReply *out)
 {
     if (!out || !fAdrenoSvc)
@@ -7481,38 +7508,44 @@ void XnuDisplay::copyLoop()
                     fGpuLate++;
             }
         } else if (work || fAdrenoSvc) {
-            uint64_t firstPa = 0;
-            if (gX1ESurfaceFence && fDpuFlipMode >= 2u && fDpuSmmuReady)
-                firstPa = preUbwc.matched && preUbwc.firstPa ? preUbwc.firstPa : lookupDpuSlotPa(surface);
-            x1e_gpu::X1ESurfaceFenceReply sf{};
-            const bool queried = adrenoQuerySurfaceFence(firstPa, &sf);
-            if (!refresh) {
-                if (queried && sf.matched) {
-                    fSurfFenceHits++;
-                    if (sf.targetFence < sf.globalFence || sf.ringFence[0] == 0ULL || sf.ringFence[1] == 0ULL)
-                        fSurfFenceSaved++;
-                } else {
-                    fSurfFenceMisses++;
-                }
-            }
             const uint32_t rate = fRefreshHz >= 30 && fRefreshHz <= 240 ? fRefreshHz : 60;
             const uint64_t budget = refresh ? 1000000000ULL / (4u * rate) :
                                     (seq && rate > 60 ? 6000000000ULL / rate : 100000000ULL);
-            const bool waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
-                [requestedAt]() {
-                    uint64_t elapsed = 0;
-                    absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
-                    return elapsed;
-                },
-                [&](uint64_t target, uint64_t remaining) {
-                    const uint32_t before = frameGpuWaitUs;
-                    const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
-                    if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
-                        ++fGpuLateWork;
-                        frameLateWork = true;
+            bool waitedOk;
+            const IOReturn turnipWait = adrenoWaitTurnipSurface(surface, budget, &frameGpuWaitUs);
+            if (turnipWait != kIOReturnUnsupported) {
+                waitedOk = (turnipWait == kIOReturnSuccess);
+            } else {
+                uint64_t firstPa = 0;
+                if (gX1ESurfaceFence && fDpuFlipMode >= 2u && fDpuSmmuReady)
+                    firstPa = preUbwc.matched && preUbwc.firstPa ? preUbwc.firstPa : lookupDpuSlotPa(surface);
+                x1e_gpu::X1ESurfaceFenceReply sf{};
+                const bool queried = adrenoQuerySurfaceFence(firstPa, &sf);
+                if (!refresh) {
+                    if (queried && sf.matched) {
+                        fSurfFenceHits++;
+                        if (sf.targetFence < sf.globalFence || sf.ringFence[0] == 0ULL || sf.ringFence[1] == 0ULL)
+                            fSurfFenceSaved++;
+                    } else {
+                        fSurfFenceMisses++;
                     }
-                    return ok;
-                });
+                }
+                waitedOk = queried && x1e_gpu::waitForScanout(sf, work, budget,
+                    [requestedAt]() {
+                        uint64_t elapsed = 0;
+                        absolutetime_to_nanoseconds(mach_absolute_time() - requestedAt, &elapsed);
+                        return elapsed;
+                    },
+                    [&](uint64_t target, uint64_t remaining) {
+                        const uint32_t before = frameGpuWaitUs;
+                        const bool ok = adrenoWaitFence(target, remaining, &frameGpuWaitUs);
+                        if (target > work && frameGpuWaitUs - before > 50u && !refresh && !frameLateWork) {
+                            ++fGpuLateWork;
+                            frameLateWork = true;
+                        }
+                        return ok;
+                    });
+            }
             const uint32_t active = __atomic_load_n(&fActiveCopySeq, __ATOMIC_ACQUIRE);
             if (!waitedOk || (seq && active != seq) || (refresh && active)) {
                 fGpuFrameSkips++;
@@ -7602,16 +7635,22 @@ bool XnuDisplay::captureSurfacePhase1(IOSurface *surface, uint64_t gpuFence, boo
         width > rowBytes / 4u || base > memory->getLength() || height > (memory->getLength() - base) / rowBytes)
         return false;
 
-    if (!ready && (gpuFence || fAdrenoSvc)) {
-        x1e_gpu::X1ESurfaceFenceReply reply{};
-        const uint64_t begin = mach_absolute_time();
-        if (!adrenoQuerySurfaceFence(0, &reply) ||
-            !x1e_gpu::waitForScanout(reply, gpuFence, 15000000ULL, [begin]() {
-                uint64_t elapsed = 0;
-                absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
-                return elapsed;
-            }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
-            return false;
+    if (!ready) {
+        const IOReturn turnipWait = adrenoWaitTurnipSurface(surface, 15000000ULL);
+        if (turnipWait != kIOReturnUnsupported) {
+            if (turnipWait != kIOReturnSuccess)
+                return false;
+        } else if (gpuFence || fAdrenoSvc) {
+            x1e_gpu::X1ESurfaceFenceReply reply{};
+            const uint64_t begin = mach_absolute_time();
+            if (!adrenoQuerySurfaceFence(0, &reply) ||
+                !x1e_gpu::waitForScanout(reply, gpuFence, 15000000ULL, [begin]() {
+                    uint64_t elapsed = 0;
+                    absolutetime_to_nanoseconds(mach_absolute_time() - begin, &elapsed);
+                    return elapsed;
+                }, [&](uint64_t target, uint64_t remaining) { return adrenoWaitFence(target, remaining); }))
+                return false;
+        }
     }
     __asm__ volatile("dsb ish" ::: "memory");
 

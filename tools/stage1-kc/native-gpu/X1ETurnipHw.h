@@ -77,6 +77,7 @@ bool     x1eTurnipIsReady();
 bool     x1eTurnipIsRecovering();
 uint64_t x1eTurnipLiveAllocBytes();
 IOReturn x1eTurnipWaitSurface(const void *surface, uint64_t deadline, uint64_t *outEndAbs);
+IOReturn x1eTurnipWaitSurfaceTimeout(const void *surface, uint64_t timeoutNs);
 size_t   x1eTurnipDescribe(char *out, size_t size);
 size_t   x1eTurnipDescribeRings(char *out, size_t size);
 

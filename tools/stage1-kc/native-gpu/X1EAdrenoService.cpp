@@ -555,6 +555,13 @@ IOReturn NativeAdrenoGpuPublished::callPlatformFunction(const OSSymbol *function
                 return kIOReturnSuccess;
             return x1eGpuWaitFence(fence, timeoutNs);
         }
+        if (functionName->isEqualTo("X1EGpuWaitSurface")) {   // TurnipMetal display sync: param1 = IOSurface*, param2 = timeout_ns
+            if (!param1) return kIOReturnBadArgument;
+            if (!x1eGpuIsTurnipMode()) return kIOReturnUnsupported;
+            const uint64_t timeoutNs = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param2));
+            x1eGmuNotifySwap();
+            return x1eTurnipWaitSurfaceTimeout(param1, timeoutNs);
+        }
         if (functionName->isEqualTo("X1EGpuScanMark")) {   // F0-1: param1 = first physical page, param2 = 1 flip / 2 latched
             scanWatchMark(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(param1)),
                           static_cast<uint32_t>(reinterpret_cast<uintptr_t>(param2)));

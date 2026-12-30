@@ -550,6 +550,15 @@ IOReturn x1eTurnipWaitSurface(const void *surface, uint64_t deadline, uint64_t *
     return rc;
 }
 
+IOReturn x1eTurnipWaitSurfaceTimeout(const void *surface, uint64_t timeoutNs)
+{
+    if (!__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+    GpuRun run{};
+    const uint64_t deadline = (timeoutNs == UINT64_MAX) ? UINT64_MAX : GpuDeadlineAfterNs(timeoutNs);
+    return gTurnip.device.waitSurface(surface, deadline, &run);
+}
+
 size_t x1eTurnipDescribe(char *out, size_t size)
 {
     if (!out || !size || !__atomic_load_n(&gTurnip.deviceStarted, __ATOMIC_ACQUIRE))

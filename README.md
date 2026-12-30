@@ -65,7 +65,7 @@
 | --- | :---: | --- |
 | Oryon CPU、3 簇 12 核 | 实测 | 已进入 macOS 用户态和 WindowServer |
 | Adreno X1-85 GPU Native 启动 | 实测 | 默认第 1 项已稳定进入桌面，图形加速工作 |
-| TurnipMetal v2（`x1e-native-metal=2`） | 实测（菜单项，非默认） | 新增 `macos-turnip` 启动项（`x1e-gpu-slumber=0`，987/1000 字节）与 `tools/install-macos-turnip.sh`；asus2 实测 `metal-conformance` 358/358、并发 `metal-bench`+`metal-rays` 0 recovery、`X1EGpuResets=0`；默认仍为 mode 1，详见 [ASUS 说明](docs/zh-CN/asus-vivobook-s15.md) |
+| TurnipMetal v2（`x1e-native-metal=2`） | 实测（菜单项，非默认） | 新增 `macos-turnip` 启动项（`x1e-gpu-slumber=0`，987/1000 字节）、`tools/install-macos-turnip.sh` 与线性表面补丁；asus2 实测整屏花屏与窗口缩放闪烁均已修复、三进程并发 0 recovery、`X1EGpuResets=0`、`metal-conformance` 363/364（1 个上游 presented-handler 时序用例）；默认仍为 mode 1，详见 [ASUS 说明](docs/zh-CN/asus-vivobook-s15.md) |
 | 32 GB 内存 | 实测 | 系统信息已识别 32 GB |
 | 2880×1620 OLED 与显示模式 | 实测 | 物理面板 2880×1620@120；默认 1440×810 精确 2× HiDPI（2880×1620 backing、120 Hz），并保留原生 2880×1620 1×；非整数缩放 1600×900 及其他非原生档位已移除 |
 | 可见设备名称与 CPU 品牌 | 实测 | “关于本机”大标题与系统信息“芯片”已显示 ASUS Vivobook S 15 / Qualcomm Snapdragon X Elite X1E-78-100；兼容性机型为无刘海的 MacBookPro17,1 |
@@ -118,6 +118,7 @@ tools/check-asus-env.sh
 | [tools/qemu-apfs-*.sh](tools/) | Linux 上经 QEMU 读写离线 APFS 的工具 |
 | [tools/apfs-repair-cloneinfo.py](tools/apfs-repair-cloneinfo.py) | 修复离线写入后 Data 卷的 `cloneinfo_xid` |
 | [tools/install-macos-turnip.sh](tools/install-macos-turnip.sh) | 在 macOS 上安装/卸载 `TurnipMetal.bundle`（`x1e-native-metal=2`，保留 mode 1 bundle） |
+| [tools/turnip-metal-asus-linear-surface.patch](tools/turnip-metal-asus-linear-surface.patch) | TurnipMetal ASUS 补丁：强制 `&BGA`/`&b38` 合成表面按线性行布局渲染（修复整屏花屏） |
 | [tools/build-xnucpu-metal-linux.py](tools/build-xnucpu-metal-linux.py) | Linux 上构建 `XnuCpuMetal.bundle` 的 arm64/arm64e slice |
 | [tools/stage4-native-metal/build-bundle-linux.py](tools/stage4-native-metal/build-bundle-linux.py) | Linux 上重建 Metal 前端并可选启用 Photos Color XR |
 | [tools/stage4-native-metal/link-bundle-linux.py](tools/stage4-native-metal/link-bundle-linux.py) | Linux 上用 cctools + 链接桩链接并签名原生 Adreno Metal 插件 |

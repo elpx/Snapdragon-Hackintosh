@@ -1,0 +1,38 @@
+diff --git a/driver/Texture.mm b/driver/Texture.mm
+index d03a0be..3d9efbc 100644
+--- a/driver/Texture.mm
++++ b/driver/Texture.mm
+@@ -79,15 +79,29 @@ bool isFullRange(IOSurfaceRef surface) {
+ }
+ 
+ SurfacePixels pixelsOf(IOSurfaceRef surface, NSUInteger plane) {
++    const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
++    const size_t planes = IOSurfaceGetPlaneCount(surface);
++    const uint64_t width = IOSurfaceGetWidthOfPlane(surface, plane);
++    uint64_t rowBytes = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
++    uint32_t compression = planes ? IOSurfaceGetCompressionTypeOfPlane(surface, plane) : 0;
++    // ASUS X1E: XnuDisplay reads lossless '&BGA' / '&b38' surfaces as plain linear rows (no UBWC decompression).
++    // Mirror losslessLinearRowBytes() in X1EGopDisplay.cpp so WindowServer's compositor surfaces stay linear too.
++    if (plane == 0 && (fourcc == '&BGA' || fourcc == '&b38')) {
++        const uint64_t linear = rowBytes / 16u;
++        if (width && (rowBytes % 16u) == 0 && linear >= width * 4u &&
++            linear < ((width + 15u) & ~15ULL) * 4u + 64u)
++            rowBytes = linear;
++        compression = 0;
++    }
+     return surfacePixels({
+         .offset = IOSurfaceGetOffsetOfPlane(surface, plane),
+-        .width = IOSurfaceGetWidthOfPlane(surface, plane),
++        .width = width,
+         .height = IOSurfaceGetHeightOfPlane(surface, plane),
+-        .bytesPerRow = IOSurfaceGetBytesPerRowOfPlane(surface, plane),
++        .bytesPerRow = rowBytes,
+         .bytesPerElement = uint32_t(IOSurfaceGetBytesPerElementOfPlane(surface, plane)),
+         .elementPixels = uint32_t(IOSurfaceGetElementWidthOfPlane(surface, plane) * IOSurfaceGetElementHeightOfPlane(surface, plane)),
+-        .compressionType = IOSurfaceGetPlaneCount(surface) ? IOSurfaceGetCompressionTypeOfPlane(surface, plane) : 0,
+-        .planes = uint32_t(IOSurfaceGetPlaneCount(surface)),
++        .compressionType = compression,
++        .planes = uint32_t(planes),
+         .surfaceBytes = IOSurfaceGetAllocSize(surface),
+     });
+ }

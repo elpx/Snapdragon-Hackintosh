@@ -35,7 +35,7 @@ static constexpr uint32_t kPreemptNudge2Us        = 50000u;     /* 50 ms */
 static constexpr uint32_t kPreemptNudgeRetryUs    = 50000u;     /* +50 ms per retry */
 static constexpr uint32_t kPreemptMaxNudges       = 8u;
 static constexpr uint32_t kPreemptWatchdogPollUs  = 20000u;     /* 20 ms poll after nudge */
-static constexpr uint32_t kPreemptSwitchTimeoutUs = 1000000u;   /* 1 s */
+static constexpr uint32_t kPreemptSwitchTimeoutUs = 5000000u;   /* 5 s: a single dispatch can run >1 s before CP can preempt */
 
 static inline uint32_t oddParity(uint32_t x)
 {
