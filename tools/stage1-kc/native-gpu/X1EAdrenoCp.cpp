@@ -11,12 +11,17 @@
 #include "NativeAdrenoABI.h"
 #include "X1EAdrenoGmu.h"
 #include "X1EAdrenoPreempt.h"
+#include "X1EAdrenoRings.h"
 #include "X1EAdrenoService.h"
+#include "X1EGpuAppPacing.h"
 #include "X1EGpuPageTable.h"
 #include "X1EGpuPtRecycle.h"
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
+#include "X1EGpuWatchdog.h"
 #include "X1EPlatformShared.h"
+#include "../native-display/X1EPowerContract.h"
+#include "X1ETurnipHw.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -64,8 +69,37 @@ static constexpr uint64_t kIovaMemptrs1    = kGpuIovaBase + 0x34000ULL; // 4 KiB
 static constexpr uint64_t kIovaSmmuInfo0   = kGpuIovaBase + 0x35000ULL; // 4 KiB
 static constexpr uint64_t kIovaSmmuInfo1   = kGpuIovaBase + 0x36000ULL; // 4 KiB
 static constexpr uint32_t kSizeSmmuInfo    = 0x01000u;
+static constexpr uint64_t kIovaRing2       = kGpuIovaBase + 0x40000ULL; // 32 KiB (TurnipMetal 4-ring)
+static constexpr uint64_t kIovaRing3       = kGpuIovaBase + 0x48000ULL; // 32 KiB (TurnipMetal 4-ring)
+static constexpr uint64_t kIovaMemptrs2    = kGpuIovaBase + 0x50000ULL; // 4 KiB
+static constexpr uint64_t kIovaMemptrs3    = kGpuIovaBase + 0x51000ULL; // 4 KiB
+static constexpr uint64_t kIovaSmmuInfo2   = kGpuIovaBase + 0x52000ULL; // 4 KiB
+static constexpr uint64_t kIovaSmmuInfo3   = kGpuIovaBase + 0x53000ULL; // 4 KiB
 static constexpr uint64_t kIovaPreemptRec0 = kGpuIovaBase + 0x100000ULL; // 4192 KiB
 static constexpr uint64_t kIovaPreemptRec1 = kGpuIovaBase + 0x520000ULL; // 4192 KiB
+static constexpr uint64_t kIovaPreemptRec2 = kGpuIovaBase + 0x940000ULL; // 4192 KiB
+static constexpr uint64_t kIovaPreemptRec3 = kGpuIovaBase + 0xD60000ULL; // 4192 KiB
+
+static inline uint64_t ringIovaOf(uint32_t r)
+{
+    static constexpr uint64_t kTbl[4] = { kIovaRing0, kIovaRing1, kIovaRing2, kIovaRing3 };
+    return kTbl[r & 3u];
+}
+static inline uint64_t memptrsIovaOf(uint32_t r)
+{
+    static constexpr uint64_t kTbl[4] = { kIovaMemptrs0, kIovaMemptrs1, kIovaMemptrs2, kIovaMemptrs3 };
+    return kTbl[r & 3u];
+}
+static inline uint64_t smmuInfoIovaOf(uint32_t r)
+{
+    static constexpr uint64_t kTbl[4] = { kIovaSmmuInfo0, kIovaSmmuInfo1, kIovaSmmuInfo2, kIovaSmmuInfo3 };
+    return kTbl[r & 3u];
+}
+static inline uint64_t preemptRecIovaOf(uint32_t r)
+{
+    static constexpr uint64_t kTbl[4] = { kIovaPreemptRec0, kIovaPreemptRec1, kIovaPreemptRec2, kIovaPreemptRec3 };
+    return kTbl[r & 3u];
+}
 
 // A740 / X1-85 dword register offsets (from MIT NativeAdrenoA740HwInit.h / NativeAdrenoPreempt.cpp)
 static constexpr uint32_t kRegRbbmGbifClientQos   = 0x00011u;
@@ -82,6 +116,11 @@ static constexpr uint32_t kGpuSpiIntid            = 332u;       // GIC SPI 300 (
 static constexpr uint32_t kIrqBitCpSw             = 1u << 8;    // CP_SW (preemption switch complete)
 static constexpr uint32_t kIrqBitCpFence          = 1u << 20;   // CP_CACHE_FLUSH_TS
 static constexpr uint32_t kIrqBitHang             = 1u << 23;   // RBBM_HANG_DETECT
+static constexpr uint32_t kRbbmInt0MaskNative     = 0x33D283C2u;
+static constexpr uint32_t kRbbmInt0MaskTurnip     = kRbbmInt0MaskNative & ~kIrqBitHang;
+static constexpr uint32_t kRegSmmuGfxPrrCfgLaddr  = 0x6008u;    // ARM_SMMU_GFX_PRR_CFG_LADDR
+static constexpr uint32_t kRegSmmuGfxPrrCfgUaddr  = 0x600Cu;    // ARM_SMMU_GFX_PRR_CFG_UADDR
+static constexpr uint32_t kSmmuCbActlrPrrBit      = 1u << 5;    // GFX_ACTLR_PRR
 static constexpr uint32_t kRegRbbmStatus          = 0x00210u;
 static constexpr uint32_t kRegRbbmStatus3         = 0x00213u;
 static constexpr uint32_t kRegRbbmPerfctrCntl     = 0x00500u;
@@ -104,6 +143,10 @@ static constexpr uint32_t kRegCpScratch2          = 0x00885u;
 static constexpr uint32_t kRegCpCtxSwitchCntl     = 0x008A0u;
 static constexpr uint32_t kRegCpCtxSwitchSmmuInfo = 0x008A1u;
 static constexpr uint32_t kRegCpCtxSwitchPrivNs   = 0x008A3u;
+// A6xx/A7xx (Adreno X1-85 / A740) CP IB1 progress registers (dword offsets, NOT A830 0x00900..0x00902)
+static constexpr uint32_t kRegCpIb1Base           = 0x00928u;
+static constexpr uint32_t kRegCpIb1BaseHi         = 0x00929u;
+static constexpr uint32_t kRegCpIb1RemSize        = 0x0092Au;
 static constexpr uint32_t kRegCpAlwaysOnCounter   = 0x00980u;
 static constexpr uint32_t kRegCpAhbCntl           = 0x0098Du;
 static constexpr uint32_t kRegCpApertureHost      = 0x00A00u;
@@ -135,7 +178,10 @@ static constexpr uint32_t kRegTpl1NcModeCntl      = 0x0B604u;
 static constexpr uint32_t kRegSecvidTsbBase       = 0x0F800u;
 static constexpr uint32_t kRegSecvidTsbSize       = 0x0F802u;
 static constexpr uint32_t kRegSecvidTsbCntl       = 0x0F803u;
+// ARM SMMUv2 CBn_FSR fault bits (FORMAT is bits 10:9 and reads 2 normally).
+static constexpr uint32_t kSmmuFsrFaultMask       = 0xC00001FEu;
 static constexpr uint32_t kRegGmuPreemptKeepalive = 0x1F8C4u;
+static constexpr uint32_t kRegGmuRpmhPowerState    = 0x1F8ECu; // GPU_GMU_CX_GMU_RPMH_POWER_STATE (low 4 bits: 0=ACTIVE, 3=IFPC)
 static constexpr uint32_t kRegGmuCgcMode          = 0x23B09u;
 static constexpr uint32_t kRegGmuCgcDelay         = 0x23B0Au;
 static constexpr uint32_t kRegGmuCgcHyst          = 0x23B0Bu;
@@ -261,12 +307,17 @@ struct GpuBuf {
     }
 };
 
-// Experimental cross-ring dependency waits can time out under load,
-// rejecting otherwise valid submissions. Require x1e-gpu-raw=1 to opt in.
-// Explicit submit fences and scanout synchronization remain independent.
-static bool gRawEnabled = false;
+// WindowServer owns ring 0 and can preempt a client between two of its
+// submissions, so a read of an imported page must wait for the other ring's
+// pending write or it composites a recycled surface. The wait is bounded: when
+// it runs out, the submission proceeds and is counted, never rejected.
+// x1e-gpu-raw=0 turns the tracking off.
+static bool gRawEnabled = true;
 static uint64_t gRawBatches = 0, gRawWaits[2]{}, gRawUs = 0, gRawErrors = 0, gRawIncomplete = 0;
 static uint64_t gR1Lease = 0;
+// Wave 5B: 合成器优先全局非合成器 App 在途上限（0=关闭，默认 2）与温和背压窗口（默认 4 ms）
+static volatile uint32_t gAppInflightCap = x1e_gpu::kDefaultAppInflightCap;
+static volatile uint32_t gAppPaceMs = x1e_gpu::kDefaultAppPaceMs;
 static X1ER1Stats gR1Stats{};
 static X1ERawDiag gRawDiag{};
 static inline void rawCount(uint64_t &v) { __atomic_add_fetch(&v,1ULL,__ATOMIC_RELAXED); }
@@ -281,6 +332,7 @@ static volatile int32_t gX1EGpuLlcc = 1;
 static volatile int32_t gX1EGpuPtWb = 1;
 static volatile int32_t gX1EGpuTlbVa = 1;
 static volatile int32_t gX1EGpuTlbBatch = 1;
+static volatile int32_t gX1EGpuPreemptIb1List = 1;
 
 struct IoMdSegProvider {
     IOMemoryDescriptor *desc = nullptr;
@@ -365,9 +417,9 @@ struct GpuPtArena {
 };
 
 struct CpState {
-    GpuPtArena<32>   kernPt;   // TTBR1: kernel SQE / Rings[2] / Memptrs[2] / Pwrup / Scratch / SmmuInfo[2] / PreemptRec[2]
-    x1e_gpu_pt::ClientArena<GpuPtArena<8192>, 8192> clientPt; // TTBR0: client BOs (up to ~16 GiB mapped across clients; 2026-12-04: was 4096, slices grew to 4 GiB)
-    GpuBuf sqe, ring[2], memptrs[2], pwrup, scratch, smmuInfo[2], preemptRec[2];
+    GpuPtArena<64>   kernPt;   // TTBR1: kernel SQE / Rings[4] / Memptrs[4] / Pwrup / Scratch / SmmuInfo[4] / PreemptRec[4]
+    x1e_gpu_pt::ClientArena<GpuPtArena<8192>, 8192> clientPt; // TTBR0: client BOs (mode 0/1 only; mode 2 uses GpuSpace)
+    GpuBuf sqe, ring[4], memptrs[4], pwrup, scratch, smmuInfo[4], preemptRec[4];
     volatile uint32_t *smmu = nullptr;
     volatile uint32_t *gpu  = nullptr;
     volatile uint32_t *gmuCore = nullptr;
@@ -383,6 +435,14 @@ struct CpState {
     IOLock *ptLock = nullptr; // Dedicated lock for clientPt & CB0 TLB maintenance (decoupled from Ring submit lock)
     bool ready = false;
     bool zapLoaded = false;
+
+    // Phase 2 (x1e-native-metal=2): TurnipMetal 4-ring / GpuSpace state
+    bool              turnipMode = false;
+    uint32_t          turnipOutputBits = 36u;
+    uint64_t          turnipTtbr0Root = 0ULL;
+    uint64_t          turnipPrrPhys = 0ULL;
+    volatile uint32_t turnipPowerRefs = 0u;
+    volatile bool     turnipRecoveringHw = false;
 
     // 5.12 & Route 2: CB0 TLB invalidation telemetry & bounded deferred TLB batch
     volatile uint64_t tlbAllCount = 0ULL;
@@ -444,6 +504,15 @@ struct CpState {
     volatile uint64_t slumberEntries = 0ULL;
     volatile uint64_t slumberWakes = 0ULL;
     volatile uint64_t slumberWarmWakes = 0ULL;
+
+    // Wave 3A: CP progress-aware software hang watchdog (never reads GX during Slumber or system sleep)
+    thread_call_t           wdCall = nullptr;
+    volatile bool           wdStopped = true;
+    volatile uint32_t       wdEnabled = 1u;
+    x1e_gpu::CpWatchdogState wdState{};
+    volatile uint64_t       wdTicks = 0ULL;
+    volatile uint64_t       wdGraces = 0ULL;
+    volatile uint64_t       wdHangs = 0ULL;
     volatile uint64_t slumberColdFallbackWakes = 0ULL;
     volatile uint64_t slumberFailures = 0ULL;
     volatile uint64_t slumberLastSleepMs = 0ULL;
@@ -456,8 +525,16 @@ static CpState gCp;
 static inline uint64_t readCntvctEl0()
 {
     uint64_t v = 0;
-    __asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
+    // Use newline, not ';': ';' starts a comment in Mach-O arm64 clang assembly.
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(v));
     return v;
+}
+
+static inline uint64_t readCntfrqEl0()
+{
+    uint64_t f = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 19200000ULL;
 }
 
 static inline uint64_t readAlwaysOnRawLocked()
@@ -475,6 +552,14 @@ static inline bool ringBusyLocked()
 {
     if (!gCp.ready || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
         return false;
+    if (gCp.turnipMode) {
+        if (__atomic_load_n(&gCp.turnipPowerRefs, __ATOMIC_ACQUIRE) > 0u ||
+            __atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE) ||
+            x1eTurnipIsRecovering() ||
+            x1eTurnipHasActiveWork())
+            return true;
+        return (gpuRd(gCp.gpu, kRegCpRbRptr) != gpuRd(gCp.gpu, kRegCpRbWptr));
+    }
     if (gCp.memptrs[0].cpu[0] != gCp.wptr[0])
         return true;
     if (gCp.preemptReady) {
@@ -600,6 +685,28 @@ static void gpuIrqHandler(void *)
     }
 
     __atomic_add_fetch(&gCp.irqTotal, 1ULL, __ATOMIC_RELAXED);
+    if (gCp.turnipMode) {
+        if (gCp.smmu) {
+            const uint32_t fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
+            if (fsr) {
+                const uint64_t far = static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x60u)) |
+                                     (static_cast<uint64_t>(rd32(gCp.smmu, gCp.cb0Off + 0x64u)) << 32);
+                wr32(gCp.smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1
+                wr32(gCp.smmu, gCp.cb0Off + 0x58u, fsr);
+                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                x1eTurnipOnFault(far);
+            }
+        }
+        if (status & kIrqBitCpSw)
+            __atomic_add_fetch(&gCp.irqCpSw, 1ULL, __ATOMIC_RELAXED);
+        if (status & kIrqBitCpFence)
+            __atomic_add_fetch(&gCp.irqFence, 1ULL, __ATOMIC_RELAXED);
+        if (status & (kIrqBitCpFence | kIrqBitCpSw))
+            x1eTurnipOnIrq(status);
+        if (status & kIrqBitHang)
+            x1eTurnipOnHangIrq();
+        return;
+    }
     if (status & kIrqBitCpSw) {
         __atomic_add_fetch(&gCp.irqCpSw, 1ULL, __ATOMIC_RELAXED);
     }
@@ -747,18 +854,41 @@ static uint32_t flushTlbBatchLocked(TlbBatchEntry *outDrained, uint32_t cap)
 static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
 {
     const bool ptWb = (__atomic_load_n(&gX1EGpuPtWb, __ATOMIC_ACQUIRE) != 0);
-    // CPU-only scratch has the same lifetime as the boot GPU arena. Keep
-    // the 48 KiB workspace out of the fixed-size KC __DATA segment.
-    if (!gCp.clientPt.idle) {
-        auto *workspace = static_cast<uint32_t *>(IOMallocZero(8192u * (sizeof(uint32_t) + sizeof(uint16_t))));
-        if (!workspace) return false;
-        gCp.clientPt.owner = workspace;
-        gCp.clientPt.idle = reinterpret_cast<uint16_t *>(workspace + 8192u);
-    }
-    gCp.clientPt.count = 0;
-    if (!gCp.kernPt.init(ptWb) || !gCp.clientPt.init(ptWb)) {
-        IOLog("[x1e-gpu] GPU CB0 PT init failed\n");
-        return false;
+    volatile uint8_t *smmu8 = reinterpret_cast<volatile uint8_t *>(smmu);
+    const uint32_t idr1 = rd32(smmu, 0x24u);
+    const uint32_t idr2 = rd32(smmu, 0x28u);
+    const uint32_t stride = (idr1 >> 31) ? 0x10000u : 0x1000u;
+    const uint32_t pages  = 1u << (((idr1 >> 28) & 7u) + 1u);
+    const uint32_t gr1    = stride;
+    const uint32_t cb0    = pages * stride; // 0x20000
+    gCp.cb0Off = cb0;
+    const uint32_t paCode = (idr2 >> 4) & 0xFu;
+    static constexpr uint32_t kPaBits[6] = { 32u, 36u, 40u, 42u, 44u, 48u };
+    gCp.turnipOutputBits = (paCode < 6u && kPaBits[paCode] >= 36u) ? kPaBits[paCode] : 36u;
+
+    if (gCp.turnipMode) {
+        if (!x1eTurnipPrepareSpace(gCp.turnipOutputBits, &gCp.turnipTtbr0Root)) {
+            IOLog("[x1e-gpu] TurnipMetal GpuSpace::prepare failed\n");
+            return false;
+        }
+        if (!gCp.kernPt.init(ptWb)) {
+            IOLog("[x1e-gpu] GPU CB0 kernPt init failed (turnipMode)\n");
+            return false;
+        }
+    } else {
+        // CPU-only scratch has the same lifetime as the boot GPU arena. Keep
+        // the 48 KiB workspace out of the fixed-size KC __DATA segment.
+        if (!gCp.clientPt.idle) {
+            auto *workspace = static_cast<uint32_t *>(IOMallocZero(8192u * (sizeof(uint32_t) + sizeof(uint16_t))));
+            if (!workspace) return false;
+            gCp.clientPt.owner = workspace;
+            gCp.clientPt.idle = reinterpret_cast<uint16_t *>(workspace + 8192u);
+        }
+        gCp.clientPt.count = 0;
+        if (!gCp.kernPt.init(ptWb) || !gCp.clientPt.init(ptWb)) {
+            IOLog("[x1e-gpu] GPU CB0 PT init failed\n");
+            return false;
+        }
     }
     if (!gCp.sqe.alloc(kIovaSqe, kSizeSqe) ||
         !gCp.ring[0].alloc(kIovaRing0, kSizeRing) ||
@@ -777,7 +907,26 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
         return false;
     }
     if (allocPreempt) {
-        if (!gCp.ring[1].alloc(kIovaRing1, kSizeRing) ||
+        if (gCp.turnipMode) {
+            bool ok = true;
+            for (uint32_t r = 1u; r < 4u && ok; ++r) {
+                ok = gCp.ring[r].alloc(ringIovaOf(r), kSizeRing) &&
+                     gCp.memptrs[r].alloc(memptrsIovaOf(r), kSizeMemptrs) &&
+                     gCp.kernPt.mapBuffer(gCp.ring[r]) &&
+                     gCp.kernPt.mapBuffer(gCp.memptrs[r]);
+            }
+            for (uint32_t r = 0u; r < 4u && ok; ++r) {
+                ok = gCp.smmuInfo[r].alloc(smmuInfoIovaOf(r), kSizeSmmuInfo) &&
+                     gCp.preemptRec[r].alloc(preemptRecIovaOf(r), x1e_gpu::kPreemptRecordBytes) &&
+                     gCp.kernPt.mapBuffer(gCp.smmuInfo[r]) &&
+                     gCp.kernPt.mapBuffer(gCp.preemptRec[r]);
+            }
+            if (!ok) {
+                IOLog("[x1e-gpu] TurnipMetal 4-ring preempt buffer alloc/map failed -> staying single-ring\n");
+            } else {
+                gCp.preemptAllocated = true;
+            }
+        } else if (!gCp.ring[1].alloc(kIovaRing1, kSizeRing) ||
             !gCp.memptrs[1].alloc(kIovaMemptrs1, kSizeMemptrs) ||
             !gCp.smmuInfo[0].alloc(kIovaSmmuInfo0, kSizeSmmuInfo) ||
             !gCp.smmuInfo[1].alloc(kIovaSmmuInfo1, kSizeSmmuInfo) ||
@@ -808,15 +957,6 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
         }
     }
 
-    volatile uint8_t *smmu8 = reinterpret_cast<volatile uint8_t *>(smmu);
-    uint32_t idr1 = rd32(smmu, 0x24u);
-    uint32_t idr2 = rd32(smmu, 0x28u);
-    uint32_t stride = (idr1 >> 31) ? 0x10000u : 0x1000u;
-    uint32_t pages  = 1u << (((idr1 >> 28) & 7u) + 1u);
-    uint32_t gr1    = stride;
-    uint32_t cb0    = pages * stride; // 0x20000
-    gCp.cb0Off = cb0;
-    uint32_t paCode = (idr2 >> 4) & 0xFu;
     constexpr uint32_t kAsid = 2u;
 
     wr32(smmu, cb0 + 0x00u, 0u);
@@ -832,7 +972,8 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
     uint32_t tcr = (2u << 30) | (tcrHalf << 16) | tcrHalf;
     wr32(smmu, cb0 + 0x30u, tcr);
     wr32(smmu, cb0 + 0x10u, (7u << 15) | (1u << 4) | paCode);
-    wr64(smmu8, cb0 + 0x20u, (static_cast<uint64_t>(kAsid) << 48) | gCp.clientPt.pagePhys[0]); // TTBR0 client
+    const uint64_t ttbr0Phys = gCp.turnipMode ? gCp.turnipTtbr0Root : gCp.clientPt.pagePhys[0];
+    wr64(smmu8, cb0 + 0x20u, (static_cast<uint64_t>(kAsid) << 48) | ttbr0Phys);                // TTBR0 client
     wr64(smmu8, cb0 + 0x28u, (static_cast<uint64_t>(kAsid) << 48) | gCp.kernPt.pagePhys[0]);   // TTBR1 kernel
     // MAIR0: idx0=0x44 (NC), idx1=0xFF (WBWA), idx2=0x04 (Device), idx3=0xF4 (Inner-NC Outer-WBRWA / LLCC)
     wr32(smmu, cb0 + 0x38u, 0xF404FF44u);
@@ -858,10 +999,11 @@ static bool setupGpuSmmuCb0(volatile uint32_t *smmu, bool allocPreempt)
         wr32(smmu, 0x800u + s * 4u, 0x80000000u | s);    // SMR: VALID | SID=s
     }
 
-    IOLog("[x1e-gpu] GPU_SMMU CB0 ready (kPt=%u cPt=%u): SCTLR=%#x ACTLR=%#x TCR=%#x TTBR0=%#llx TTBR1=%#llx\n",
+    IOLog("[x1e-gpu] GPU_SMMU CB0 ready (mode=%s kPt=%u cPt=%u): SCTLR=%#x ACTLR=%#x TCR=%#x TTBR0=%#llx TTBR1=%#llx\n",
+          gCp.turnipMode ? "turnip" : "native",
           gCp.kernPt.used, gCp.clientPt.used, rd32(smmu, cb0 + 0x00u), rd32(smmu, cb0 + 0x04u),
           rd32(smmu, cb0 + 0x30u),
-          (unsigned long long)((static_cast<uint64_t>(kAsid) << 48) | gCp.clientPt.pagePhys[0]),
+          (unsigned long long)((static_cast<uint64_t>(kAsid) << 48) | ttbr0Phys),
           (unsigned long long)((static_cast<uint64_t>(kAsid) << 48) | gCp.kernPt.pagePhys[0]));
     return true;
 }
@@ -1159,7 +1301,8 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gpuWr(gpuVa, kRegUcheCacheWays, 1u << 23);
     gpuWr(gpuVa, kRegCpAhbCntl, 1u);
     gpuWr(gpuVa, kRegRbbmPerfctrCntl, 1u);
-    gpuWr(gpuVa, kRegRbbmHangIntCntl, (1u << 30) | 0xCFFFFFu);
+    // TurnipMetal 模式下由 GpuScheduler::tick() 抢占探针判定真挂起，禁用 RBBM 1.3s 硬件误杀中断
+    gpuWr(gpuVa, kRegRbbmHangIntCntl, gCp.turnipMode ? 0u : ((1u << 30) | 0xCFFFFFu));
     gpuWr(gpuVa, kRegUcheClientPf, (1u << 7) | 1u);
 
     gpuWr(gpuVa, kRegCpProtectCntl, (1u << 0) | (1u << 1) | (1u << 3));
@@ -1183,7 +1326,7 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gpuWr(gpuVa, kRegCpApertureHost, 0u);
     gpuWr(gpuVa, kRegUcheModeCntl, 3u << 21);
     gpuWr(gpuVa, kRegRbbmNcModeCntl, 1u);
-    gpuWr(gpuVa, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpuVa, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
     gpuWr64(gpuVa, kRegCpSqeInstrBase, kIovaSqe);
 
     // Program Ring 0 (32 KiB, block=32 -> CP_RB_CNTL = (2<<8)|12 = 0x20c)
@@ -1195,12 +1338,21 @@ static bool programA740HwAndRingLocked(volatile uint32_t *gpuVa,
     gCp.restoreWptr[1] = false;
     gCp.memptrs[0].cpu[0] = 0u;
     if (gCp.preemptAllocated) {
-        gCp.memptrs[1].cpu[0] = 0u;
-        for (uint32_t i = 0; i < (kSizeRing / 4u); i++)
-            gCp.ring[1].cpu[i] = 0u;
+        const uint32_t maxR = gCp.turnipMode ? 4u : 2u;
+        for (uint32_t r = 1u; r < maxR; ++r) {
+            if (gCp.memptrs[r].cpu)
+                gCp.memptrs[r].cpu[0] = 0u;
+            if (gCp.ring[r].cpu) {
+                for (uint32_t i = 0; i < (kSizeRing / 4u); i++)
+                    gCp.ring[r].cpu[i] = 0u;
+            }
+        }
         gpuWr(gpuVa, kRegRbCtxSwitchGmem, 1u);
+        gpuWr(gpuVa, kRegCpCtxSwitchCntl, 0u);
         gpuWr(gpuVa, kRegCpCtxSwitchSmmuInfo, 0u);
         gpuWr(gpuVa, kRegCpCtxSwitchSmmuInfo + 1u, 0u);
+        gpuWr(gpuVa, kRegCpCtxSwitchPrivNs, 0u);
+        gpuWr(gpuVa, kRegCpCtxSwitchPrivNs + 1u, 0u);
     }
     __asm__ volatile("dsb sy" ::: "memory");
     gpuWr64(gpuVa, kRegCpRbBase, kIovaRing0);
@@ -1307,7 +1459,7 @@ static bool recoverHungGpuLocked(const char *reason)
     // 3. Clear any stalled / pending GPU SMMU CB0 fault and flush TLB (lock order: gCp.lock -> gCp.ptLock)
     if (gCp.ptLock)
         IOLockLock(gCp.ptLock);
-    uint32_t curFsr = rd32(smmu, gCp.cb0Off + 0x58u);
+    uint32_t curFsr = rd32(smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
     if (curFsr) {
         wr32(smmu, gCp.cb0Off + 0x08u, 1u); // CB0_RESUME: TNR=1 (terminate stalled tx)
         wr32(smmu, gCp.cb0Off + 0x58u, curFsr);
@@ -1336,7 +1488,7 @@ static bool recoverHungGpuLocked(const char *reason)
     // 7. Clear stale RBBM interrupts and restore mask
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
     if (stale) gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-    gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpu, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
 
     if (ok) {
         // Re-initialize preemption records/SMMU info and reset scheduler (keep dead flag)
@@ -1389,9 +1541,110 @@ static bool recoverHungGpuLocked(const char *reason)
 
 static void initPreemptPagesLocked();
 static void servicePreemptLocked();
+static bool writeWptrFenced(uint32_t value);
+static bool isHwIdleAtWptrLocked(uint32_t *outHwWptr);
+static bool primeRing0ForTurnipLocked(volatile uint32_t *gpu, volatile uint32_t *smmu, const char *label);
 
 // G-2a: Fast transparent resume from GMU Slumber power collapse (caller holds gCp.lock).
 // Does NOT touch faults/recoveryEpoch/poisoned and preserves monotonic gCp.seqno & completed fences.
+static void stopWatchdogLocked();
+static void startWatchdogLocked();
+
+static x1e_gpu::CpProgressSnapshot sampleCpProgressLocked()
+{
+    x1e_gpu::CpProgressSnapshot snap{};
+    if (!gCp.ready || !gCp.gpu ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE))
+        return snap;
+    snap.fence[0]      = gCp.memptrs[0].cpu ? gCp.memptrs[0].cpu[1] : 0u;
+    snap.fence[1]      = gCp.memptrs[1].cpu ? gCp.memptrs[1].cpu[1] : 0u;
+    snap.shadowRptr[0] = gCp.memptrs[0].cpu ? gCp.memptrs[0].cpu[0] : 0u;
+    snap.shadowRptr[1] = gCp.memptrs[1].cpu ? gCp.memptrs[1].cpu[0] : 0u;
+    snap.loadedRing    = gCp.currentRing[1] ? 1u : 0u;
+    snap.hwRptr        = gpuRd(gCp.gpu, kRegCpRbRptr);
+    const uint32_t lo  = gpuRd(gCp.gpu, kRegCpIb1Base);
+    const uint32_t hi  = gpuRd(gCp.gpu, kRegCpIb1BaseHi);
+    snap.ib1Base       = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    snap.ib1Rem        = gpuRd(gCp.gpu, kRegCpIb1RemSize);
+    snap.valid         = true;
+    return snap;
+}
+
+static void watchdogScheduleLocked()
+{
+    if (!gCp.wdCall || __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u)
+        return;
+    uint64_t dl = 0;
+    clock_interval_to_deadline(250u, kMillisecondScale, &dl);
+    thread_call_enter_delayed(gCp.wdCall, dl);
+}
+
+static void stopWatchdogLocked()
+{
+    __atomic_store_n(&gCp.wdStopped, true, __ATOMIC_RELEASE);
+    gCp.wdState.reset();
+    if (gCp.wdCall)
+        thread_call_cancel(gCp.wdCall);
+}
+
+static void startWatchdogLocked()
+{
+    if (!gCp.wdCall || __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE))
+        return;
+    gCp.wdState.reset();
+    __atomic_store_n(&gCp.wdStopped, false, __ATOMIC_RELEASE);
+    watchdogScheduleLocked();
+}
+
+static void watchdogCallThunk(thread_call_param_t, thread_call_param_t)
+{
+    if (!gCp.lock || __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE))
+        return;
+    IOLockLock(gCp.lock);
+    if (!gCp.ready || !gCp.gpu ||
+        __atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) == 0u ||
+        __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gCp.lock);
+        return;
+    }
+    __atomic_add_fetch(&gCp.wdTicks, 1ULL, __ATOMIC_RELAXED);
+    const bool busy = ringBusyLocked();
+    const auto snap = busy ? sampleCpProgressLocked() : x1e_gpu::CpProgressSnapshot{};
+    const auto act = gCp.wdState.step(busy, snap);
+    if (act == x1e_gpu::WatchdogAction::ProgressGrace) {
+        __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+    } else if (act == x1e_gpu::WatchdogAction::TriggerHang) {
+        __atomic_add_fetch(&gCp.wdHangs, 1ULL, __ATOMIC_RELAXED);
+        IOLog("[x1e-gpu] CP watchdog HANG: r=%u f=[%u,%u] srptr=[%u,%u] hwRptr=%#x ib1=%#llx rem=%#x\n",
+              snap.loadedRing, snap.fence[0], snap.fence[1],
+              snap.shadowRptr[0], snap.shadowRptr[1], snap.hwRptr,
+              static_cast<unsigned long long>(snap.ib1Base), snap.ib1Rem);
+        if (gCp.recoverEnabled) {
+            const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
+            const uint64_t failuresBefore = gCp.recoveryFailures;
+            recoverHungGpuLocked("cp-watchdog");
+            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                updateSharedStatus();
+            }
+        }
+    }
+    if (!__atomic_load_n(&gCp.wdStopped, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE)) {
+        watchdogScheduleLocked();
+    }
+    IOLockUnlock(gCp.lock);
+}
+
 static bool wakeFromSlumberLocked()
 {
     if (!__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
@@ -1428,52 +1681,87 @@ static bool wakeFromSlumberLocked()
     uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
     if (stale)
         gpuWr(gpu, kRegRbbmIntClearCmd, stale);
-    gpuWr(gpu, kRegRbbmInt0Mask, 0x33D283C2u);
+    gpuWr(gpu, kRegRbbmInt0Mask, gCp.turnipMode ? kRbbmInt0MaskTurnip : kRbbmInt0MaskNative);
 
     // Sync ring completion counters & dual-ring state back to curSeq without touching faults/epoch
-    gCp.seqno = curSeq;
-    gCp.memptrs[0].cpu[1] = curSeq32;
-    gCp.memptrs[0].cpu[3] = curSeq32;
-    if (gCp.preemptAllocated) {
-        gCp.memptrs[1].cpu[1] = curSeq32;
-        gCp.memptrs[1].cpu[3] = curSeq32;
-        initPreemptPagesLocked();
-        if (gCp.preemptReady && !gCp.preempt.dead) {
-            const uint64_t post0 = kIovaMemptrs0 + 64u;
-            uint32_t primeRing0[22] = {
-                pm4Type7(0x56u, 12u),
-                0u, 0u, 0u,
-                1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
-                3u, 0u, 0u,
-                4u, 0u, 0u,
-                pm4Type7(0x55u, 3u),
-                static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
-                pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u,
-            };
-            ringSubmitAndWait(gpu, smmu, primeRing0, 22u, "SLUMBER_PREEMPT_PRIME");
+    if (gCp.turnipMode) {
+        if (gCp.preemptAllocated && gCp.preemptReady) {
+            if (!primeRing0ForTurnipLocked(gpu, smmu, "TURNIP_SLUMBER_PRIME")) {
+                IOLog("[x1e-gpu] Turnip Slumber wake ring 0 prime failed\n");
+                __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
+                return false;
+            }
+        }
+        // Keep Ring 0 at its live hardware pointer (never rewrite CP_RB_RPTR/WPTR=0 while SQE runs).
+        // Reset X1EAdrenoRings synchronously under gCp.lock before clearing slumbering to avoid races.
+        x1eTurnipResetRingsOnWake(gCp.wptr[0]);
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
+    } else {
+        gCp.seqno = curSeq;
+        gCp.memptrs[0].cpu[1] = curSeq32;
+        gCp.memptrs[0].cpu[3] = curSeq32;
+        if (gCp.preemptAllocated) {
+            gCp.memptrs[1].cpu[1] = curSeq32;
+            gCp.memptrs[1].cpu[3] = curSeq32;
             initPreemptPagesLocked();
+            if (gCp.preemptReady && !gCp.preempt.dead) {
+                const uint64_t post0 = kIovaMemptrs0 + 64u;
+                const uint32_t primeRing0[17] = {
+                    pm4Type7(0x56u, 12u),
+                    0u, 0u, 0u,
+                    1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
+                    3u, 0u, 0u,
+                    4u, 0u, 0u,
+                    pm4Type7(0x55u, 3u),
+                    static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
+                };
+                // ringSubmitAndWait appends a fence. The idle ring must end in
+                // YIELD or the first switch waits for the scheduler's nudge.
+                bool idle = false;
+                if (ringSubmitAndWait(gpu, smmu, primeRing0, 17u, "SLUMBER_PREEMPT_PRIME")) {
+                    const uint32_t yield[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
+                    ringEmit(yield, 5u);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    if (writeWptrFenced(gCp.wptr[0])) {
+                        for (unsigned t = 0; t < 1000u; ++t) {
+                            uint32_t wptr = 0;
+                            if (isHwIdleAtWptrLocked(&wptr) && wptr == gCp.wptr[0]) {
+                                idle = true;
+                                break;
+                            }
+                            IODelay(1);
+                        }
+                    }
+                }
+                // Do not rewrite the records while the CP can still access them.
+                if (!idle) {
+                    IOLog("[x1e-gpu] Slumber wake ring 0 prime failed\n");
+                    __atomic_add_fetch(&gCp.slumberFailures, 1ULL, __ATOMIC_RELAXED);
+                    return false;
+                }
+                initPreemptPagesLocked();
+            }
+            gCp.preempt.reset(0u, true);
+            if (gCp.queueTracker)
+                gCp.queueTracker->reset();
+            if (gCp.statusLock && gCp.dualRing) {
+                IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
+                gCp.dualRing->reset(curSeq32);
+                IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
+            }
         }
-        gCp.preempt.reset(0u, true);
-        if (gCp.queueTracker)
-            gCp.queueTracker->reset();
-        if (gCp.statusLock && gCp.dualRing) {
-            IOInterruptState ist = IOSimpleLockLockDisableInterrupt(gCp.statusLock);
-            gCp.dualRing->reset(curSeq32);
-            IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
-        }
+
+        __asm__ volatile("dsb sy" ::: "memory");
+        __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
+        updateSharedStatus();
+        startWatchdogLocked();
     }
 
-    __asm__ volatile("dsb sy" ::: "memory");
-    __atomic_store_n(&gCp.slumbering, false, __ATOMIC_RELEASE);
-    updateSharedStatus();
-
     const uint64_t tWakeEnd = readCntvctEl0();
-    const uint64_t sleepMs = (tWakeStart > gCp.slumberEnterCntvct)
-        ? (((tWakeStart - gCp.slumberEnterCntvct) * 1000ULL) / 19200000ULL)
-        : 0ULL;
-    const uint64_t wakeUs = (tWakeEnd > tWakeStart)
-        ? (((tWakeEnd - tWakeStart) * 1000000ULL) / 19200000ULL)
-        : 0ULL;
+    const uint64_t cntFrq = readCntfrqEl0();
+    const uint64_t sleepMs = x1e_slumber::ticksToMs(gCp.slumberEnterCntvct, tWakeStart, cntFrq);
+    const uint64_t wakeUs = x1e_slumber::ticksToUs(tWakeStart, tWakeEnd, cntFrq);
 
     __atomic_add_fetch(&gCp.slumberWakes, 1ULL, __ATOMIC_RELAXED);
     if (coldFallback)
@@ -1533,6 +1821,8 @@ static bool enterSlumberLocked(bool forceWaitIdle)
     gpuWr(gCp.gpu, kRegCpSqeCntl, 0u);
     __asm__ volatile("dsb sy" ::: "memory");
 
+    // Stop CP watchdog BEFORE GX_GDSC drops so watchdogCallThunk never touches GX MMIO in Slumber.
+    stopWatchdogLocked();
     // Set slumbering BEFORE GX_GDSC drops so gpuIrqHandler/readTimestamp never touch GX MMIO
     __atomic_store_n(&gCp.slumbering, true, __ATOMIC_RELEASE);
 
@@ -1601,11 +1891,12 @@ static void initPreemptPagesLocked()
     if (!gCp.preemptAllocated)
         return;
     constexpr uint32_t kPostambleOff = 64u; // dwords offset: 64 / 4 = 16
-    const uint64_t ttbr0 = (2ULL << 48) | gCp.clientPt.pagePhys[0];
+    const uint64_t ttbr0 = (2ULL << 48) | (gCp.turnipMode ? gCp.turnipTtbr0Root : gCp.clientPt.pagePhys[0]);
+    const uint32_t maxR = gCp.turnipMode ? 4u : 2u;
 
-    for (uint32_t r = 0u; r < 2u; r++) {
-        const uint64_t rIova = (r == 0u) ? kIovaRing0 : kIovaRing1;
-        const uint64_t mIova = (r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1;
+    for (uint32_t r = 0u; r < maxR; r++) {
+        const uint64_t rIova = ringIovaOf(r);
+        const uint64_t mIova = memptrsIovaOf(r);
         // Write 11-dword KMD postamble at memptrs[r] + 64:
         //   CP_REG_RMW(0x050E, ~0, 1) + CP_WAIT_REG_MEM(EQ, 0x050F, 1, 1)
         volatile uint32_t *post = gCp.memptrs[r].cpu + (kPostambleOff / 4u);
@@ -1621,9 +1912,10 @@ static void initPreemptPagesLocked()
         post[9]  = 1u;
         post[10] = 0u;
 
+        const uint32_t initWptr = (gCp.turnipMode && r > 0u) ? 0u : gCp.wptr[r];
         x1e_gpu::writePreemptRecord(
             reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[r].cpu)),
-            rIova, mIova, mIova + 8u, 0x020Cu, gCp.wptr[r]);
+            rIova, mIova, mIova + 8u, 0x020Cu, initWptr);
         x1e_gpu::writeSmmuInfo(
             reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.smmuInfo[r].cpu)),
             ttbr0, 2u, 0u, 0u);
@@ -1963,18 +2255,121 @@ static bool runPreemptBringupSelftestLocked()
     return true;
 }
 
+static bool turnipStartSwitchHw(void *, unsigned targetRing, uint32_t targetWptr, bool usesGmem)
+{
+    if (targetRing >= 4u || !gCp.preemptReady || !gCp.gpu || !gCp.gmuCore)
+        return false;
+    /* A pending CP_SW ack from the previous switch must be handled before
+     * arming the next one; arming while the interrupt is still asserted can
+     * leave CP_CONTEXT_SWITCH_CNTL.STOP stuck until recovery. The IRQ path
+     * clears CP_SW, then calls completed()->look() to retry immediately. */
+    if (__atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE) &&
+        (gpuRd(gCp.gpu, kRegRbbmInt0Status) & kIrqBitCpSw))
+        return false;
+    gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    x1e_gpu::setRecordWptr(
+        reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[targetRing].cpu)),
+        targetWptr);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    const uint64_t infoIova = smmuInfoIovaOf(targetRing);
+    const uint64_t recIova  = preemptRecIovaOf(targetRing);
+    if (!preemptWr32(kRegCpCtxSwitchSmmuInfo, static_cast<uint32_t>(infoIova)) ||
+        !preemptWr32(kRegCpCtxSwitchSmmuInfo + 1u, static_cast<uint32_t>(infoIova >> 32)) ||
+        !preemptWr32(kRegCpCtxSwitchPrivNs, static_cast<uint32_t>(recIova)) ||
+        !preemptWr32(kRegCpCtxSwitchPrivNs + 1u, static_cast<uint32_t>(recIova >> 32))) {
+        gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
+        return false;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Fenced preemption register writes wake GMU from IFPC, but the CP must
+     * not be handed STOP while the GMU is still transitioning to ACTIVE
+     * (KGSL gen7_gmu_wait_for_active_transition before CP_CTXSWITCH_CNTL). */
+    for (unsigned i = 0u; i < 100u; i++) {
+        if ((gmuRd(gCp.gmuCore, kRegGmuRpmhPowerState) & 0xFu) == 0u)
+            break;
+        IODelay(5);
+    }
+
+    const uint32_t cntl = (1u << 0) | (1u << 6) | (1u << 9) | (usesGmem ? (1u << 8) : 0u);
+    if (!preemptWr32(kRegCpCtxSwitchCntl, cntl)) {
+        gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
+        return false;
+    }
+    return true;
+}
+
+static bool turnipRetriggerSwitch(void *)
+{
+    if (!gCp.gpu || !gCp.gmuCore || !gCp.preemptReady)
+        return false;
+    if (!preemptWr32(kRegCpCtxSwitchCntl, 0u))
+        return false;
+    __asm__ volatile("dsb sy" ::: "memory");
+    const uint32_t cntl = (1u << 0) | (1u << 6) | (1u << 9) | (1u << 8);
+    return preemptWr32(kRegCpCtxSwitchCntl, cntl);
+}
+
+static bool primeRing0ForTurnipLocked(volatile uint32_t *gpu, volatile uint32_t *smmu, const char *label)
+{
+    if (!gCp.preemptAllocated)
+        return false;
+    initPreemptPagesLocked();
+    const uint64_t post0 = kIovaMemptrs0 + 64u;
+    const uint32_t primePkt[17] = {
+        pm4Type7(0x56u, 12u),
+        0u, 0u, 0u,
+        1u, static_cast<uint32_t>(kIovaPreemptRec0), static_cast<uint32_t>(kIovaPreemptRec0 >> 32),
+        3u, 0u, 0u,
+        4u, 0u, 0u,
+        pm4Type7(0x55u, 3u),
+        static_cast<uint32_t>(post0), static_cast<uint32_t>(post0 >> 32), 11u | (3u << 20),
+    };
+    // ringSubmitAndWait appends a fence; append YIELD afterwards and wait for CP idle
+    // so Ring 0 rests cleanly at its live wptr (never forge CP_RB_RPTR/WPTR=0 while SQE runs).
+    bool idle = false;
+    if (ringSubmitAndWait(gpu, smmu, primePkt, 17u, label)) {
+        const uint32_t yield[5] = { pm4Type7(0x6Bu, 4u), 0u, 0u, 1u, 0u };
+        ringEmit(yield, 5u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (writeWptrFenced(gCp.wptr[0])) {
+            for (unsigned t = 0; t < 1000u; ++t) {
+                uint32_t wptr = 0u;
+                if (isHwIdleAtWptrLocked(&wptr) && wptr == gCp.wptr[0]) {
+                    idle = true;
+                    break;
+                }
+                IODelay(1);
+            }
+        }
+    }
+    if (idle)
+        initPreemptPagesLocked();
+    return idle;
+}
+
 } // namespace
 
 bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
                         volatile uint32_t *gpuVa,
                         volatile uint32_t *gmuCoreVa)
 {
+    uint32_t nativeMetalArg = 0u;
+    PE_parse_boot_argn("x1e-native-metal", &nativeMetalArg, sizeof(nativeMetalArg));
+    gCp.turnipMode = (nativeMetalArg == 2u);
+
     uint32_t rawArg = 0u;
-    gRawEnabled = PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) && rawArg == 1u;
-    uint32_t preemptArg = 0u;
-    PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
-    if (preemptArg > 3u)
-        preemptArg = 3u;
+    gRawEnabled = !gCp.turnipMode &&
+                  (!PE_parse_boot_argn("x1e-gpu-raw", &rawArg, sizeof(rawArg)) || rawArg != 0u);
+    uint32_t preemptArg = gCp.turnipMode ? 3u : 0u;
+    if (!gCp.turnipMode) {
+        PE_parse_boot_argn("x1e-gpu-preempt", &preemptArg, sizeof(preemptArg));
+        if (preemptArg > 3u)
+            preemptArg = 3u;
+    }
     gCp.preemptBootMode = preemptArg;
     __atomic_store_n(&gCp.preemptMode, preemptArg, __ATOMIC_RELEASE);
 
@@ -2003,8 +2398,23 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
     PE_parse_boot_argn("x1e-gpu-tlb-batch", &tlbBatchArg, sizeof(tlbBatchArg));
     __atomic_store_n(&gX1EGpuTlbBatch, tlbBatchArg ? 1 : 0, __ATOMIC_RELEASE);
 
-    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
-          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
+    uint32_t preemptIb1ListArg = 1u;
+    PE_parse_boot_argn("x1e-gpu-preempt-ib1list", &preemptIb1ListArg, sizeof(preemptIb1ListArg));
+    __atomic_store_n(&gX1EGpuPreemptIb1List, preemptIb1ListArg ? 1 : 0, __ATOMIC_RELEASE);
+
+    uint32_t appInflightArg = x1e_gpu::kDefaultAppInflightCap;
+    if (PE_parse_boot_argn("x1e-gpu-app-inflight", &appInflightArg, sizeof(appInflightArg)))
+        __atomic_store_n(&gAppInflightCap, x1e_gpu::clampAppInflightCap(appInflightArg), __ATOMIC_RELEASE);
+    uint32_t appPaceMsArg = x1e_gpu::kDefaultAppPaceMs;
+    if (PE_parse_boot_argn("x1e-gpu-app-pace-ms", &appPaceMsArg, sizeof(appPaceMsArg)) &&
+        x1e_gpu::isValidAppPaceMs(appPaceMsArg))
+        __atomic_store_n(&gAppPaceMs, appPaceMsArg, __ATOMIC_RELEASE);
+
+    IOLog("[x1e-gpu] === Stage 4.3b GPU CP/SQE/PM4 Bring-up (sqe=%u zap=%u preempt=%u ib1list=%d appCap=%u paceMs=%u pages2m=%d llcc=%d ptWb=%d tlbVa=%d tlbBatch=%d) ===\n",
+          x1e_sqe_fw_size, x1e_zap_fw_size, preemptArg, gX1EGpuPreemptIb1List,
+          __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE),
+          gX1EGpu2mPages, gX1EGpuLlcc, gX1EGpuPtWb, gX1EGpuTlbVa, gX1EGpuTlbBatch);
     if (x1e_sqe_fw_size < 64u || x1e_sqe_fw_size > kSizeSqe) {
         IOLog("[x1e-gpu] Invalid SQE firmware size %u\n", x1e_sqe_fw_size);
         return false;
@@ -2038,65 +2448,136 @@ bool x1eAdrenoCpBringup(volatile uint32_t *smmuVa,
         PE_parse_boot_argn("x1e-gpu-recover", &wantRecover, sizeof(wantRecover));
         gCp.recoverEnabled = (wantRecover != 0u);
 
-        initSharedStatusPage();
-        attachGpuIrq(gpuVa);
-
-        if (gCp.preemptAllocated) {
+        if (gCp.turnipMode) {
+            // Attach IRQ and run its 7-dword self-test BEFORE priming Ring 0 and capturing bootRing0Wptr,
+            // otherwise probe[7] advances HW rptr/wptr and overwrites memptrs[0].cpu[1] behind X1EAdrenoRings' back.
+            attachGpuIrq(gpuVa);
             IOLockLock(gCp.lock);
-            initPreemptPagesLocked();
-            if (runPreemptBringupSelftestLocked()) {
-                gCp.preemptCall = thread_call_allocate_with_options(
-                    preemptCallThunk, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
-                gCp.preemptTimerCall = thread_call_allocate_with_options(
-                    preemptCallThunk, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
-                gCp.preemptReady = (gCp.preemptCall != nullptr);
-                if (!gCp.preemptReady)
-                    gCp.preempt.dead = true;
-            } else {
-                gCp.preemptReady = false;
-                gCp.preempt.dead = true;
+            gCp.preemptReady = gCp.preemptAllocated && primeRing0ForTurnipLocked(gpuVa, smmuVa, "TURNIP_PRIME");
+            const uint32_t bootRing0Wptr = gCp.wptr[0];
+            IOLockUnlock(gCp.lock);
+
+            x1e_turnip::X1ERingMem rmem[4]{};
+            for (uint32_t r = 0u; r < 4u; ++r) {
+                rmem[r].ringCpu        = gCp.ring[r].cpu;
+                rmem[r].ringIova       = ringIovaOf(r);
+                rmem[r].memptrsCpu     = gCp.memptrs[r].cpu;
+                rmem[r].memptrsIova    = memptrsIovaOf(r);
+                rmem[r].preemptRecCpu  = gCp.preemptRec[r].cpu
+                    ? reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.preemptRec[r].cpu))
+                    : nullptr;
+                rmem[r].preemptRecIova = preemptRecIovaOf(r);
+                rmem[r].smmuInfoCpu    = gCp.smmuInfo[r].cpu
+                    ? reinterpret_cast<uint8_t *>(const_cast<uint32_t *>(gCp.smmuInfo[r].cpu))
+                    : nullptr;
+                rmem[r].smmuInfoIova   = smmuInfoIovaOf(r);
             }
-            IOLockUnlock(gCp.lock);
-        }
-        updateSharedStatus();
-
-        // Optional boot-time soft-reset selftest (x1e-gpu-recover-selftest=1)
-        uint32_t recoverSelftest = 0u;
-        PE_parse_boot_argn("x1e-gpu-recover-selftest", &recoverSelftest, sizeof(recoverSelftest));
-        if (recoverSelftest) {
-            IOLockLock(gCp.lock);
-            bool recOk = recoverHungGpuLocked("boot-selftest");
-            IOLockUnlock(gCp.lock);
-            if (recOk && __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
-                // Verify SPI 300 fence IRQ still fires cleanly after RBBM soft reset
-                uint64_t beforeIrq = __atomic_load_n(&gCp.irqFence, __ATOMIC_ACQUIRE);
-                IOLockLock(gCp.lock);
-                uint64_t fence = gCp.seqno + 1ULL;
-                __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
-                uint32_t probe[7] = {
-                    pm4Type7(0x10u, 0u),
-                    pm4Type7(0x46u, 4u),
-                    0x31u | (1u << 27) | (1u << 31),
-                    static_cast<uint32_t>(kIovaMemptrs0 + 4u),
-                    static_cast<uint32_t>((kIovaMemptrs0 + 4u) >> 32),
-                    static_cast<uint32_t>(fence),
-                    pm4Type7(0x12u, 0u),
-                };
-                ringEmit(probe, 7u);
-                __asm__ volatile("dsb sy" ::: "memory");
-                gpuWr(gpuVa, kRegCpRbWptr, gCp.wptr[0]);
-                IOLockUnlock(gCp.lock);
-                bool postIrqOk = false;
-                for (unsigned t = 0; t < 500u; t++) {
-                    if (__atomic_load_n(&gCp.irqFence, __ATOMIC_ACQUIRE) > beforeIrq) {
-                        postIrqOk = true;
-                        break;
-                    }
-                    IODelay(100);
+            x1e_turnip::X1ERingsOps rops{};
+            rops.context = nullptr;
+            rops.writeWptr = [](void *, uint32_t wptr) { (void)writeWptrFenced(wptr); };
+            rops.readSwitchCntl = [](void *) -> uint32_t {
+                return gCp.gpu ? gpuRd(gCp.gpu, kRegCpCtxSwitchCntl) : 0u;
+            };
+            rops.startSwitch = turnipStartSwitchHw;
+            rops.retriggerSwitch = turnipRetriggerSwitch;
+            rops.endSwitch = [](void *, unsigned) {
+                if (gCp.gmuCore) {
+                    gmuWr(gCp.gmuCore, kRegGmuPreemptKeepalive, 0u);
+                    __asm__ volatile("dsb sy" ::: "memory");
                 }
-                IOLog("[x1e-gpu] Post-recovery IRQ verification: %s (irqFence=%llu)\n",
-                      postIrqOk ? "PASS" : "FAIL",
-                      static_cast<unsigned long long>(gCp.irqFence));
+            };
+            rops.isIdleAtWptr = [](void *, uint32_t *outHwWptr) -> bool {
+                return gCp.gpu ? isHwIdleAtWptrLocked(outHwWptr) : false;
+            };
+            rops.irqEnabled = [](void *) -> bool {
+                return __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE);
+            };
+            rops.barrier = [](void *) { __asm__ volatile("dsb sy" ::: "memory"); };
+            rops.onSwitchTimeout = [](void *, unsigned targetRing) {
+                x1eTurnipOnSwitchTimeout(targetRing);
+            };
+            rops.armWatchdog = [](void *, uint32_t delayUs) {
+                x1eTurnipArmWatchdog(delayUs);
+            };
+
+            const uint64_t ttbr0WithAsid = (2ULL << 48) | gCp.turnipTtbr0Root;
+            if (!x1eTurnipInitHardware(rmem, rops, gCp.preemptReady, gCp.turnipOutputBits, ttbr0WithAsid, 2u, bootRing0Wptr)) {
+                IOLog("[x1e-gpu] TurnipMetal hardware init FAILED\n");
+                gCp.ready = false;
+                return false;
+            }
+        } else {
+            initSharedStatusPage();
+            attachGpuIrq(gpuVa);
+
+            if (gCp.preemptAllocated) {
+                IOLockLock(gCp.lock);
+                initPreemptPagesLocked();
+                if (runPreemptBringupSelftestLocked()) {
+                    gCp.preemptCall = thread_call_allocate_with_options(
+                        preemptCallThunk, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+                    gCp.preemptTimerCall = thread_call_allocate_with_options(
+                        preemptCallThunk, nullptr, THREAD_CALL_PRIORITY_HIGH, THREAD_CALL_OPTIONS_ONCE);
+                    gCp.preemptReady = (gCp.preemptCall != nullptr);
+                    if (!gCp.preemptReady)
+                        gCp.preempt.dead = true;
+                } else {
+                    gCp.preemptReady = false;
+                    gCp.preempt.dead = true;
+                }
+                IOLockUnlock(gCp.lock);
+            }
+            updateSharedStatus();
+
+            uint32_t wantWd = 1u;
+            PE_parse_boot_argn("x1e-gpu-watchdog", &wantWd, sizeof(wantWd));
+            __atomic_store_n(&gCp.wdEnabled, wantWd ? 1u : 0u, __ATOMIC_RELEASE);
+            gCp.wdCall = thread_call_allocate_with_options(
+                watchdogCallThunk, nullptr, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+            if (gCp.wdCall) {
+                IOLockLock(gCp.lock);
+                startWatchdogLocked();
+                IOLockUnlock(gCp.lock);
+            }
+
+            // Optional boot-time soft-reset selftest (x1e-gpu-recover-selftest=1)
+            uint32_t recoverSelftest = 0u;
+            PE_parse_boot_argn("x1e-gpu-recover-selftest", &recoverSelftest, sizeof(recoverSelftest));
+            if (recoverSelftest) {
+                IOLockLock(gCp.lock);
+                bool recOk = recoverHungGpuLocked("boot-selftest");
+                IOLockUnlock(gCp.lock);
+                if (recOk && __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE)) {
+                    // Verify SPI 300 fence IRQ still fires cleanly after RBBM soft reset
+                    uint64_t beforeIrq = __atomic_load_n(&gCp.irqFence, __ATOMIC_ACQUIRE);
+                    IOLockLock(gCp.lock);
+                    uint64_t fence = gCp.seqno + 1ULL;
+                    __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
+                    uint32_t probe[7] = {
+                        pm4Type7(0x10u, 0u),
+                        pm4Type7(0x46u, 4u),
+                        0x31u | (1u << 27) | (1u << 31),
+                        static_cast<uint32_t>(kIovaMemptrs0 + 4u),
+                        static_cast<uint32_t>((kIovaMemptrs0 + 4u) >> 32),
+                        static_cast<uint32_t>(fence),
+                        pm4Type7(0x12u, 0u),
+                    };
+                    ringEmit(probe, 7u);
+                    __asm__ volatile("dsb sy" ::: "memory");
+                    gpuWr(gpuVa, kRegCpRbWptr, gCp.wptr[0]);
+                    IOLockUnlock(gCp.lock);
+                    bool postIrqOk = false;
+                    for (unsigned t = 0; t < 500u; t++) {
+                        if (__atomic_load_n(&gCp.irqFence, __ATOMIC_ACQUIRE) > beforeIrq) {
+                            postIrqOk = true;
+                            break;
+                        }
+                        IODelay(100);
+                    }
+                    IOLog("[x1e-gpu] Post-recovery IRQ verification: %s (irqFence=%llu)\n",
+                          postIrqOk ? "PASS" : "FAIL",
+                          static_cast<unsigned long long>(gCp.irqFence));
+                }
             }
         }
 
@@ -2263,7 +2744,7 @@ void x1eGpuUnmapClientPagesDeferred(uint64_t iova, uint64_t bytes,
 
 void x1eGpuFlushPendingTlb()
 {
-    if (!gCp.ready || !gCp.ptLock)
+    if (!gCp.ready || !gCp.ptLock || gCp.turnipMode)
         return;
     TlbBatchEntry drained[x1e_gpu::TlbBatchQueue<IOMemoryDescriptor>::kMaxEntries];
     IOLockLock(gCp.ptLock);
@@ -2276,46 +2757,68 @@ void x1eGpuFlushPendingTlb()
 // Temporary pacing must stop even if the diagnostic shell never returns.
 // One atomic snapshot: expiry in uptime milliseconds, pace byte, depth byte.
 // A zero word is the normal fast path. Reads and submits never renew it.
-static constexpr uint32_t kR1Default = 4u << 8;
-static inline uint32_t r1Settings()
+static inline uint32_t r1LeaseSnapshot(bool *activeOut)
 {
-    uint64_t value = __atomic_load_n(&gR1Lease,__ATOMIC_ACQUIRE);
-    if (!value) return kR1Default;
-    if (nowUs()/1000ULL < (value >> 16)) return uint32_t(value & 0xffffu);
-    // Expiry must not clear a concurrent operator update.
-    __atomic_compare_exchange_n(&gR1Lease,&value,0ULL,false,__ATOMIC_RELAXED,__ATOMIC_RELAXED);
-    return kR1Default;
+    uint64_t value = __atomic_load_n(&gR1Lease, __ATOMIC_ACQUIRE);
+    if (!value) {
+        if (activeOut) *activeOut = false;
+        return 0u;
+    }
+    if (nowUs() / 1000ULL < (value >> 16)) {
+        if (activeOut) *activeOut = true;
+        return uint32_t(value & 0xffffu);
+    }
+    // 过期清理不得覆盖并发写入的新租约
+    __atomic_compare_exchange_n(&gR1Lease, &value, 0ULL, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+    if (activeOut) *activeOut = false;
+    return 0u;
 }
 
 static void setR1Field(uint32_t mask, uint32_t field)
 {
-    uint64_t old = __atomic_load_n(&gR1Lease,__ATOMIC_RELAXED);
+    uint64_t old = __atomic_load_n(&gR1Lease, __ATOMIC_RELAXED);
     for (;;) {
-        const uint64_t now = nowUs()/1000ULL;
-        const uint32_t current = now < (old >> 16) ? uint32_t(old & 0xffffu) : kR1Default;
+        const uint64_t now = nowUs() / 1000ULL;
+        const uint32_t basePace = __atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE);
+        const uint32_t baseCap = __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE);
+        const uint32_t baseWord = (basePace << 8) | baseCap;
+        const uint32_t current = (old && now < (old >> 16)) ? uint32_t(old & 0xffffu) : baseWord;
         const uint32_t next = (current & ~mask) | field;
-        const uint64_t value = next == kR1Default ? 0ULL : ((now + 90000ULL) << 16) | next;
-        if (__atomic_compare_exchange_n(&gR1Lease,&old,value,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED))
+        const uint64_t value = (next == baseWord) ? 0ULL : ((now + 90000ULL) << 16) | next;
+        if (__atomic_compare_exchange_n(&gR1Lease, &old, value, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
             return;
     }
 }
 
 uint32_t x1eGpuGetR1PaceMs()
 {
-    return r1Settings() >> 8;
+    bool active = false;
+    const uint32_t lease = r1LeaseSnapshot(&active);
+    return x1e_gpu::effectiveR1PaceMs(__atomic_load_n(&gAppPaceMs, __ATOMIC_ACQUIRE), active, lease >> 8);
 }
 void x1eGpuSetR1PaceMs(uint32_t ms)
 {
-    if (ms == 4u || ms == 16u || ms == 40u)
-        setR1Field(0xff00u,ms << 8);
+    if (x1e_gpu::isValidAppPaceMs(ms))
+        setR1Field(0xff00u, ms << 8);
 }
 uint32_t x1eGpuGetR1DepthLimit()
 {
-    return r1Settings() & 0xffu;
+    bool active = false;
+    const uint32_t lease = r1LeaseSnapshot(&active);
+    return x1e_gpu::effectiveR1DepthLimit(__atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE), active, lease & 0xffu);
 }
 void x1eGpuSetR1DepthLimit(uint32_t limit)
 {
-    if (limit <= 64u) setR1Field(0xffu,limit);
+    if (limit <= x1e_gpu::kMaxAppInflightCap)
+        setR1Field(0xffu, limit);
+}
+uint32_t x1eGpuGetAppInflightCap()
+{
+    return __atomic_load_n(&gAppInflightCap, __ATOMIC_ACQUIRE);
+}
+void x1eGpuSetAppInflightCap(uint32_t cap)
+{
+    __atomic_store_n(&gAppInflightCap, x1e_gpu::clampAppInflightCap(cap), __ATOMIC_RELEASE);
 }
 
 void x1eGpuGetR1Stats(X1ER1Stats *out)
@@ -2413,6 +2916,7 @@ void x1eGpuGetRawStats(X1ERawStats *out)
     out->diag.extensions = load(&gRawDiag.extensions);
     out->diag.extendedSuccess = load(&gRawDiag.extendedSuccess);
     out->diag.waitPeakUs = load(&gRawDiag.waitPeakUs);
+    out->diag.proceeded = load(&gRawDiag.proceeded);
 }
 
 static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t knownRing, uint64_t rawLimit);
@@ -2429,6 +2933,12 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     uint64_t previousRawTarget = 0;
     uint64_t fallbackEndUs = 0, fallbackLimit = 0;
     bool chased = false;
+    bool stopWaiting = false; // Dependency wait given up: submit as if untracked.
+    auto giveUp = [&](uint64_t &reason) {
+        rawCount(reason);
+        rawCount(gRawDiag.proceeded);
+        stopWaiting = true;
+    };
     if (!gCp.ready || !iovas || !dwords || !count || !outFence)
         return kIOReturnBadArgument;
 
@@ -2453,7 +2963,7 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
     uint32_t r = 0u;
 
     constexpr uint32_t kRingDwords = kSizeRing / 4u;
-    const uint64_t needed = (usePreempt ? 72u : 28u) + count * 4ULL;
+    const uint64_t needed = x1e_gpu::ringSubmitBudgetDwords(usePreempt, count);
     if (needed >= kRingDwords) {
         IOLockUnlock(gCp.lock);
         return kIOReturnNoSpace;
@@ -2484,16 +2994,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             const uint32_t other = r ^ 1u;
             batch->ledger->retire(0, gCp.memptrs[0].cpu[1], reap);
             batch->ledger->retire(1, gCp.memptrs[1].cpu[1], reap);
+            if (stopWaiting) break;
             uint64_t target = 0;
-            if (!batch->ledger->room(r,*batch)) {
-                IOLockUnlock(gCp.lock);
-                return rawReject(gRawDiag.ledgerFull,kIOReturnNoResources);
-            }
             bool conservative = false;
             if (!batch->ledger->dependency(r,*batch,target,&conservative) ||
                 (conservative && (!target || target > gCp.seqno))) {
-                IOLockUnlock(gCp.lock);
-                return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+                giveUp(gRawDiag.compareLimit);
+                break;
             }
             if (!target) break;
             // Sample scheduler state while locked. Progress is observed on
@@ -2524,10 +3031,19 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             }
             const uint64_t endUs = conservative && fallbackEndUs < rawDeadlineUs ?
                                    fallbackEndUs : rawDeadlineUs;
-            if (start >= endUs)
-                return rawReject(gRawDiag.chaseBudget,kIOReturnTimeout);
-            if (spin >= 2000u)
-                return rawReject(gRawDiag.spinLimit,kIOReturnTimeout);
+            if (start >= endUs || spin >= 2000u) {
+                giveUp(start >= endUs ? gRawDiag.chaseBudget : gRawDiag.spinLimit);
+                IOLockLock(gCp.lock);
+                if (!gCp.ready || __atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.poisoned, __ATOMIC_ACQUIRE) ||
+                    __atomic_load_n(&gCp.recoveryEpoch, __ATOMIC_ACQUIRE) != epoch ||
+                    usePreempt != (gCp.preemptReady && !gCp.preempt.dead)) {
+                    IOLockUnlock(gCp.lock);
+                    return rawReject(gRawDiag.stateChanged,kIOReturnNotReady);
+                }
+                continue;
+            }
             uint64_t windowStart = start;
             for (unsigned attempt = 0; ; ++attempt) {
                 const uint64_t end = endUs + windowUs * attempt;
@@ -2569,8 +3085,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                     uint64_t latest = 0;
                     bool uncertain = false;
                     if (!batch->ledger->dependency(r,*batch,latest,&uncertain)) {
-                        IOLockUnlock(gCp.lock);
-                        return rawReject(gRawDiag.compareLimit,kIOReturnNoResources);
+                        giveUp(gRawDiag.compareLimit);
+                        break;
                     }
                     if (!uncertain && latest == target) {
                         windowStart = nowUs();
@@ -2583,14 +3099,14 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                         }
                     }
                 }
-                IOLockUnlock(gCp.lock);
                 if (chased) rawCount(gRawDiag.timeoutChased);
                 if (wasLoaded) rawCount(gRawDiag.timeoutLoaded);
                 if (wasArmed) rawCount(gRawDiag.timeoutArmed);
                 if (progress) rawCount(gRawDiag.timeoutProgress);
-                return rawReject(gRawDiag.waitTimeout,kIOReturnTimeout);
+                giveUp(gRawDiag.waitTimeout);
+                break; // Lock held, state checked above.
             }
-            // A writer could have submitted while unlocked. Recheck room,
+            // A writer could have submitted while unlocked. Recheck ring space,
             // ring selection and the live dependency set before emitting PM4.
             continue;
         }
@@ -2614,6 +3130,8 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
 
     const uint64_t mIova = (r == 0u) ? kIovaMemptrs0 : kIovaMemptrs1;
     const uint64_t recIova = (r == 0u) ? kIovaPreemptRec0 : kIovaPreemptRec1;
+    const bool allowMidPreempt = x1e_gpu::allowMidSubmissionPreempt(
+        usePreempt, r, __atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0);
 
     // Prologue: BR sync + UCHE flush/invalidate + WFI (+ preemption pseudo-regs & amble) + BOTH threads + IFPC disable
     uint32_t prologue[11] = {
@@ -2642,8 +3160,25 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
         ringEmitOn(r, prologue, 11u);
     }
 
+    // A6: 非桌面环开启中段抢占区间（RM6_IB1LIST_START）；每段 IB1 开头会切 BR/BV 线程，多段之间须先退出抢占并汇合 BR/BV。
+    if (allowMidPreempt) {
+        const uint32_t startMarker[2] = {
+            pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListStart,
+        };
+        ringEmitOn(r, startMarker, 2u);
+    }
+
     // Emit each user IB1
     for (uint32_t i = 0; i < count; i++) {
+        if (i > 0u && allowMidPreempt) {
+            const uint32_t betweenIbs[8] = {
+                pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListEnd,   // CP_SET_MARKER RM6_IB1LIST_END
+                pm4Type7(0x17u, 1u), (1u << 31) | 1u,                   // CP_THREAD_CONTROL SYNC|BR
+                pm4Type7(0x17u, 1u), 3u,                                // CP_THREAD_CONTROL BOTH
+                pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListStart, // CP_SET_MARKER RM6_IB1LIST_START
+            };
+            ringEmitOn(r, betweenIbs, 8u);
+        }
         uint32_t ib[4] = {
             pm4Type7(0x3Fu, 3u),
             static_cast<uint32_t>(iovas[i]),
@@ -2651,6 +3186,13 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
             dwords[i],
         };
         ringEmitOn(r, ib, 4u);
+    }
+
+    if (allowMidPreempt) {
+        const uint32_t endMarker[2] = {
+            pm4Type7(0x65u, 1u), x1e_gpu::kCpSetMarkerIb1ListEnd,
+        };
+        ringEmitOn(r, endMarker, 2u);
     }
 
     // Epilogue: sync BR + CACHE_CLEAN timestamp fence to memptrs[r]+4 + marker restore (+ yield)
@@ -2713,14 +3255,15 @@ IOReturn x1eGpuSubmitIbs(const uint64_t *iovas, const uint32_t *dwords,
                 rawCount(gR1Stats.samples);
                 __atomic_add_fetch(&gR1Stats.depthSum,depth,__ATOMIC_RELAXED);
                 const uint32_t limit = x1eGpuGetR1DepthLimit();
-                if (limit && depth > limit && pace && !previousRawTarget &&
-                    x1e_gpu::priorityToRing(3u,effPriority) == 1u)
-                    *pace = X1ER1Pace{oldest,epoch,limit,x1eGpuGetR1PaceMs()};
+                const bool isCompositor = (pace == nullptr) || (x1e_gpu::priorityToRing(3u, effPriority) == 0u);
+                if (x1e_gpu::shouldPaceAppSubmit(isCompositor, 3u, r, depth, limit, previousRawTarget != 0ULL))
+                    *pace = X1ER1Pace{oldest, epoch, limit, x1eGpuGetR1PaceMs()};
             }
             IOSimpleLockUnlockEnableInterrupt(gCp.statusLock, ist);
         }
     }
-    if (batch) batch->ledger->record(r,*batch,fence);
+    if (batch && !batch->ledger->record(r,*batch,fence))
+        rawCount(gRawDiag.ledgerFull);
     x1eAdrenoRecordSurfaceWrites(writePages, writeCount, writesComplete, fence, r);
     __atomic_store_n(&gCp.seqno, fence, __ATOMIC_RELEASE);
     if (usePreempt) {
@@ -2851,15 +3394,29 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
                     if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                         IOLockLock(gCp.lock);
                         if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                            const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                            const uint64_t failuresBefore = gCp.recoveryFailures;
-                            recoverHungGpuLocked("fence-timeout-irq");
-                            // 仅当存在 SMMU fault 或恢复失败/进入 poisoned 时递增 fault_epoch，
-                            // 避免可恢复超时误触发 WindowServer StaleGeneration 死锁。
-                            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
-                                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
-                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                                updateSharedStatus();
+                            const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
+                            bool cpAdvancing = false;
+                            if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+                                const auto s0 = sampleCpProgressLocked();
+                                if (s0.valid) {
+                                    IODelay(2000);
+                                    const auto s1 = sampleCpProgressLocked();
+                                    cpAdvancing = s1.valid && x1e_gpu::CpWatchdogState::cpStateChanged(s0, s1);
+                                }
+                            }
+                            if (cpAdvancing) {
+                                __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+                                IOLog("[x1e-gpu] WaitFence(IRQ) slow shader still advancing CP — deferring reset to watchdog\n");
+                            } else {
+                                const uint64_t failuresBefore = gCp.recoveryFailures;
+                                recoverHungGpuLocked("fence-timeout-irq");
+                                // 仅当存在 SMMU fault 或恢复失败/进入 poisoned 时递增 fault_epoch，
+                                // 避免可恢复超时误触发 WindowServer StaleGeneration 死锁。
+                                if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                                    __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                                    __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                    updateSharedStatus();
+                                }
                             }
                         }
                         IOLockUnlock(gCp.lock);
@@ -2935,13 +3492,27 @@ static IOReturn waitFenceImpl(uint64_t fence, uint64_t timeoutNs, uint32_t known
                 if (timeoutNs >= 500000000ULL && gCp.recoverEnabled) {
                     IOLockLock(gCp.lock);
                     if (static_cast<int32_t>(readDoneForFence(target, nullptr) - target) < 0) {
-                        const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u);
-                        const uint64_t failuresBefore = gCp.recoveryFailures;
-                        recoverHungGpuLocked("fence-timeout-poll");
-                        if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
-                            __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
-                            __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
-                            updateSharedStatus();
+                        const uint32_t cb0Fsr = rd32(gCp.smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
+                        bool cpAdvancing = false;
+                        if (cb0Fsr == 0u && __atomic_load_n(&gCp.wdEnabled, __ATOMIC_ACQUIRE) != 0u) {
+                            const auto s0 = sampleCpProgressLocked();
+                            if (s0.valid) {
+                                IODelay(2000);
+                                const auto s1 = sampleCpProgressLocked();
+                                cpAdvancing = s1.valid && x1e_gpu::CpWatchdogState::cpStateChanged(s0, s1);
+                            }
+                        }
+                        if (cpAdvancing) {
+                            __atomic_add_fetch(&gCp.wdGraces, 1ULL, __ATOMIC_RELAXED);
+                            IOLog("[x1e-gpu] WaitFence(poll) slow shader still advancing CP — deferring reset to watchdog\n");
+                        } else {
+                            const uint64_t failuresBefore = gCp.recoveryFailures;
+                            recoverHungGpuLocked("fence-timeout-poll");
+                            if (cb0Fsr != 0u || gCp.recoveryFailures > failuresBefore ||
+                                __atomic_load_n(&gCp.poisoned, __ATOMIC_RELAXED)) {
+                                __atomic_add_fetch(&gCp.faults, 1ULL, __ATOMIC_RELAXED);
+                                updateSharedStatus();
+                            }
                         }
                     }
                     IOLockUnlock(gCp.lock);
@@ -3003,6 +3574,13 @@ bool x1eGpuRingBusy()
 {
     if (!gCp.ready || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
         return false;
+    if (gCp.turnipMode) {
+        if (__atomic_load_n(&gCp.turnipPowerRefs, __ATOMIC_ACQUIRE) > 0u ||
+            __atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE) ||
+            x1eTurnipIsRecovering())
+            return true;
+        return gCp.gpu && (gpuRd(gCp.gpu, kRegCpRbRptr) != gpuRd(gCp.gpu, kRegCpRbWptr));
+    }
     if (gCp.memptrs[0].cpu[0] != __atomic_load_n(&gCp.wptr[0], __ATOMIC_ACQUIRE))
         return true;
     if (gCp.preemptReady) {
@@ -3047,6 +3625,7 @@ void x1eGpuGetPreemptStats(X1EGpuPreemptStats *out)
     out->allocated      = gCp.preemptAllocated;
     out->active         = gCp.preemptReady && !gCp.preempt.dead && (out->mode > 0u);
     out->dead           = gCp.preempt.dead;
+    out->ib1List        = (__atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0);
     out->loadedRing     = gCp.preempt.loadedRing;
     out->armed          = gCp.preempt.armed;
     out->agingUs        = gCp.preempt.agingUs;
@@ -3090,6 +3669,16 @@ void x1eGpuSetPreemptAgingUs(uint32_t us)
 uint32_t x1eGpuGetPreemptAgingUs()
 {
     return gCp.preempt.agingUs;
+}
+
+void x1eGpuSetPreemptIb1List(bool enable)
+{
+    __atomic_store_n(&gX1EGpuPreemptIb1List, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+bool x1eGpuGetPreemptIb1List()
+{
+    return __atomic_load_n(&gX1EGpuPreemptIb1List, __ATOMIC_ACQUIRE) != 0;
 }
 
 void x1eGpuSetScanoutUbwcEnabled(bool enabled)
@@ -3266,27 +3855,362 @@ bool x1eGpuWakeFromSlumber()
 
 void x1eGpuPrepareForSystemSleep()
 {
-    x1eGmuPreSystemSleep();
-    if (!gCp.ready || !gCp.lock)
+    if (!gCp.ready || !gCp.lock) {
+        x1eGmuPreSystemSleep();
         return;
+    }
+    /* 先阻断外部提交并通知 GMU DCVS 停手，再单线程刷新 TLB、关断 GX 并门控非保留时钟 */
+    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
+    x1eGmuPreSystemSleep();
+    const uint64_t t0 = mach_absolute_time();
     x1eGpuFlushPendingTlb();
     IOLockLock(gCp.lock);
-    __atomic_store_n(&gCp.systemSleepBlocked, true, __ATOMIC_RELEASE);
     bool ok = enterSlumberLocked(true);
+    bool clkGated = false;
+    if (ok) {
+        clkGated = x1eGmuSystemSleepGateClocks(true);
+    }
     IOLockUnlock(gCp.lock);
-    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d gxPowered=%d\n",
-          ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
+    uint64_t elapsedNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &elapsedNs);
+    if (ok) {
+        x1epower::markQuiesced(x1epower::kQuiesceGpu, true);
+    } else {
+        (void)x1epower::cancelSystemSleep("X1EAdreno", "gpu-slumber-failed");
+    }
+    IOLog("[x1e-gpu] PrepareForSystemSleep -> slumber=%d clkGate=%d gxPowered=%d (%llu ms)\n",
+          ok ? 1 : 0, clkGated ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0, elapsedNs / 1000000ULL);
 }
 
 void x1eGpuResumeFromSystemSleep()
 {
+    x1epower::markQuiesced(x1epower::kQuiesceGpu, false);
     if (gCp.ready && gCp.lock) {
         IOLockLock(gCp.lock);
+        (void)x1eGmuSystemSleepGateClocks(false);
         bool ok = wakeFromSlumberLocked();
+        if (ok && gCp.turnipMode) {
+            x1eTurnipSyncClock(readAlwaysOnRawLocked(), mach_absolute_time());
+        }
         __atomic_store_n(&gCp.systemSleepBlocked, false, __ATOMIC_RELEASE);
         IOLockUnlock(gCp.lock);
         IOLog("[x1e-gpu] ResumeFromSystemSleep -> wake=%d gxPowered=%d\n",
               ok ? 1 : 0, x1eGmuIsGxPowered() ? 1 : 0);
     }
     x1eGmuPostSystemWake();
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 (x1e-native-metal=2): TurnipMetal kernel core hardware primitives
+// ---------------------------------------------------------------------------
+
+bool x1eGpuIsTurnipMode()
+{
+    return gCp.turnipMode;
+}
+
+uint64_t x1eGpuReadAlwaysOnRaw()
+{
+    if (!gCp.ready || !gCp.gpu || __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
+        return gCp.savedAlwaysOnTicks;
+    return readAlwaysOnRawLocked();
+}
+
+IOReturn x1eGpuTurnipTlbFlush(uint64_t iova, uint64_t bytes)
+{
+    if (!gCp.ready || !gCp.smmu || !gCp.ptLock)
+        return kIOReturnNotReady;
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+
+    IOLockLock(gCp.ptLock);
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gCp.ptLock);
+        return kIOReturnNotReady;
+    }
+    syncCb0TlbRangeLocked(iova, bytes);
+    IOLockUnlock(gCp.ptLock);
+    return kIOReturnSuccess;
+}
+
+bool x1eGpuTurnipTlbStill()
+{
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
+        return true;
+    if (x1eTurnipIsRecovering() || __atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE)) {
+        // Wait until recovery has halted SQE/GBIF or finished; once halted/reset, TLB is safe.
+        if (gCp.lock) {
+            IOLockLock(gCp.lock);
+            IOLockUnlock(gCp.lock);
+        }
+        return true;
+    }
+    return false;
+}
+
+IOReturn x1eGpuTurnipTlbSettle()
+{
+    if (!gCp.ready || !gCp.smmu || !gCp.ptLock)
+        return kIOReturnNotReady;
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE))
+        return kIOReturnNotReady;
+    IOLockLock(gCp.ptLock);
+    syncCb0TlbAllLocked();
+    IOLockUnlock(gCp.ptLock);
+    return kIOReturnSuccess;
+}
+
+void x1eGpuTurnipSmmuFaultDisable()
+{
+    if (!gCp.smmu || !gCp.ptLock)
+        return;
+    IOLockLock(gCp.ptLock);
+    for (uint32_t s = 0; s < 2u; ++s)
+        wr32(gCp.smmu, 0x800u + s * 4u, 0u); // Clear SMR[0/1] VALID bit
+    syncCb0TlbAllLocked();
+    IOLockUnlock(gCp.ptLock);
+}
+
+IOReturn x1eGpuTurnipSetPrr(uint64_t phys)
+{
+    if (!gCp.smmu || !gCp.ptLock || !phys)
+        return kIOReturnUnsupported;
+    IOLockLock(gCp.ptLock);
+    const uint32_t lo = static_cast<uint32_t>(phys & 0xFFFFFFFFULL);
+    const uint32_t hi = static_cast<uint32_t>(phys >> 32);
+    wr32(gCp.smmu, kRegSmmuGfxPrrCfgLaddr, lo);
+    wr32(gCp.smmu, kRegSmmuGfxPrrCfgUaddr, hi);
+    const uint32_t rbLo = rd32(gCp.smmu, kRegSmmuGfxPrrCfgLaddr);
+    const uint32_t rbHi = rd32(gCp.smmu, kRegSmmuGfxPrrCfgUaddr);
+    if (rbLo != lo || rbHi != hi) {
+        IOLockUnlock(gCp.ptLock);
+        IOLog("[x1e-gpu] SMMU PRR register write mismatch: want=%#llx got=%#x:%#x -> fallback\n",
+              static_cast<unsigned long long>(phys), rbHi, rbLo);
+        return kIOReturnUnsupported;
+    }
+    const uint32_t oldActlr = rd32(gCp.smmu, gCp.cb0Off + 0x04u);
+    const uint32_t newActlr = oldActlr | kSmmuCbActlrPrrBit;
+    wr32(gCp.smmu, gCp.cb0Off + 0x04u, newActlr);
+    const uint32_t rbActlr = rd32(gCp.smmu, gCp.cb0Off + 0x04u);
+    syncCb0TlbAllLocked();
+    gCp.turnipPrrPhys = phys;
+    IOLockUnlock(gCp.ptLock);
+    IOLog("[x1e-gpu] SMMU PRR active: phys=%#llx ACTLR=%#x->%#x\n",
+          static_cast<unsigned long long>(phys), oldActlr, rbActlr);
+    return kIOReturnSuccess;
+}
+
+IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTicks, uint64_t *outCpuAbs)
+{
+    if (outWokeFromSlumber) *outWokeFromSlumber = false;
+    if (!gCp.ready || !gCp.lock)
+        return kIOReturnNotReady;
+    IOLockLock(gCp.lock);
+    if (__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gCp.lock);
+        return kIOReturnNotResponding;
+    }
+    const bool wasSlumber = __atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE);
+    if (wasSlumber) {
+        if (!wakeFromSlumberLocked()) {
+            IOLockUnlock(gCp.lock);
+            return kIOReturnNotResponding;
+        }
+        if (outWokeFromSlumber) *outWokeFromSlumber = true;
+        if (outGpuTicks) *outGpuTicks = readAlwaysOnRawLocked();
+        if (outCpuAbs) *outCpuAbs = mach_absolute_time();
+    }
+    __atomic_add_fetch(&gCp.turnipPowerRefs, 1u, __ATOMIC_ACQ_REL);
+    IOLockUnlock(gCp.lock);
+    return kIOReturnSuccess;
+}
+
+void x1eGpuTurnipPowerRelease()
+{
+    uint32_t cur = __atomic_load_n(&gCp.turnipPowerRefs, __ATOMIC_ACQUIRE);
+    while (cur > 0u) {
+        if (__atomic_compare_exchange_n(&gCp.turnipPowerRefs, &cur, cur - 1u,
+                                        true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            break;
+    }
+}
+
+bool x1eGpuTurnipPowerAwake()
+{
+    if (!gCp.ready)
+        return false;
+    return !__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gCp.systemSleepBlocked, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&gCp.turnipRecoveringHw, __ATOMIC_ACQUIRE);
+}
+
+bool x1eGpuTurnipIrqEnabled()
+{
+    return __atomic_load_n(&gCp.irqEnabled, __ATOMIC_ACQUIRE);
+}
+
+void x1eGpuTurnipLogSwitchTimeout(unsigned fromRing, unsigned targetRing,
+                                  uint32_t nudgeCount, uint64_t elapsedUs,
+                                  uint32_t swWptr)
+{
+    if (!gCp.gpu || !gCp.smmu)
+        return;
+    volatile uint32_t *gpu = gCp.gpu;
+    volatile uint32_t *smmu = gCp.smmu;
+    const uint32_t fsr = rd32(smmu, gCp.cb0Off + 0x58u);
+    const uint64_t far = static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x60u)) |
+                         (static_cast<uint64_t>(rd32(smmu, gCp.cb0Off + 0x64u)) << 32);
+    const uint32_t fsynr0 = rd32(smmu, gCp.cb0Off + 0x68u);
+    const uint32_t ahb = gCp.gmuCore ? gmuRd(gCp.gmuCore, kRegGmuAhbFenceStatus) : 0u;
+    const uint32_t keep = gCp.gmuCore ? gmuRd(gCp.gmuCore, kRegGmuPreemptKeepalive) : 0u;
+    const uint32_t pwr = gCp.gmuCore ? gmuRd(gCp.gmuCore, kRegGmuRpmhPowerState) : 0u;
+    IOLog("[x1e-turnip] TMO_DIAG from=%u target=%u nudges=%u elapsed=%llu swWptr=%u cntl_now=%#x RBBM=%#x STATUS3=%#x INT0=%#x CP_FLT=%#x rptr=%u wptr=%u ib1=%#x:%#x rem=%#x lvl=%#x sqe=%#x ahb=%#x keep=%#x pwr=%#x fsr=%#x far=%#llx fsynr0=%#x\n",
+          fromRing, targetRing, nudgeCount,
+          static_cast<unsigned long long>(elapsedUs), swWptr,
+          gpuRd(gpu, kRegCpCtxSwitchCntl),
+          gpuRd(gpu, kRegRbbmStatus), gpuRd(gpu, kRegRbbmStatus3),
+          gpuRd(gpu, kRegRbbmInt0Status), gpuRd(gpu, kRegCpHwFault),
+          gpuRd(gpu, kRegCpRbRptr), gpuRd(gpu, kRegCpRbWptr),
+          gpuRd(gpu, kRegCpIb1BaseHi), gpuRd(gpu, kRegCpIb1Base),
+          gpuRd(gpu, kRegCpIb1RemSize), gpuRd(gpu, 0x008ABu),
+          gpuRd(gpu, kRegCpSqeCntl), ahb, keep, pwr, fsr,
+          static_cast<unsigned long long>(far), fsynr0);
+    for (uint32_t r = 0u; r < 4u; ++r) {
+        const uint32_t m0 = gCp.memptrs[r].cpu ? gCp.memptrs[r].cpu[0] : 0u;
+        const uint32_t m1 = gCp.memptrs[r].cpu ? gCp.memptrs[r].cpu[1] : 0u;
+        const uint32_t m2 = gCp.memptrs[r].cpu ? gCp.memptrs[r].cpu[2] : 0u;
+        const uint32_t m3 = gCp.memptrs[r].cpu ? gCp.memptrs[r].cpu[3] : 0u;
+        const uint32_t prMagic = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[0] : 0u;
+        const uint32_t prInfo  = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[1] : 0u;
+        const uint32_t prErrno = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[2] : 0u;
+        const uint32_t prData  = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[3] : 0u;
+        const uint32_t prCntl  = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[4] : 0u;
+        const uint32_t prRptr  = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[5] : 0u;
+        const uint32_t prWptr  = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[6] : 0u;
+        const uint32_t prRa    = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[8] : 0u;
+        const uint32_t prRb    = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[10] : 0u;
+        const uint32_t prBv    = gCp.preemptRec[r].cpu ? gCp.preemptRec[r].cpu[14] : 0u;
+        const uint32_t siMagic = gCp.smmuInfo[r].cpu ? gCp.smmuInfo[r].cpu[0] : 0u;
+        const uint64_t siTtbr0 = gCp.smmuInfo[r].cpu
+            ? (static_cast<uint64_t>(gCp.smmuInfo[r].cpu[2]) |
+               (static_cast<uint64_t>(gCp.smmuInfo[r].cpu[3]) << 32))
+            : 0ULL;
+        const uint32_t siAsid  = gCp.smmuInfo[r].cpu ? gCp.smmuInfo[r].cpu[4] : 0u;
+        IOLog("[x1e-turnip] TMO_RING[%u] memp[r=%u f=%u bv=%u/%u] prec[magic=%#x info=%#x errno=%#x data=%#x cntl=%#x rptr=%u wptr=%u ra=%#x rb=%#x bv=%#x] smi[magic=%#x ttbr0=%#llx asid=%u]\n",
+              r, m0, m1, m2, m3, prMagic, prInfo, prErrno, prData, prCntl, prRptr, prWptr,
+              prRa, prRb, prBv, siMagic, static_cast<unsigned long long>(siTtbr0), siAsid);
+    }
+    IOLog("[x1e-turnip] TMO_CP cur=[%u,%u] wptr=[%u,%u] restore=[%u,%u] alloc=%u ready=%u loaded=%u armed=%u dead=%u turnip=%u\n",
+          gCp.currentRing[0] ? 1u : 0u, gCp.currentRing[1] ? 1u : 0u,
+          gCp.wptr[0], gCp.wptr[1],
+          gCp.restoreWptr[0] ? 1u : 0u, gCp.restoreWptr[1] ? 1u : 0u,
+          gCp.preemptAllocated ? 1u : 0u, gCp.preemptReady ? 1u : 0u,
+          gCp.preempt.loadedRing, gCp.preempt.armed ? 1u : 0u,
+          gCp.preempt.dead ? 1u : 0u, gCp.turnipMode ? 1u : 0u);
+}
+
+bool x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *outCpuAbs, uint32_t *outRing0Wptr)
+{
+    if (outRing0Wptr) *outRing0Wptr = 0u;
+    if (!gCp.ready || !gCp.lock || !gCp.gpu || !gCp.smmu || !gCp.gmuCore)
+        return false;
+
+    IOLockLock(gCp.lock);
+    __atomic_store_n(&gCp.turnipRecoveringHw, true, __ATOMIC_RELEASE);
+
+    volatile uint32_t *gpu = gCp.gpu;
+    volatile uint32_t *smmu = gCp.smmu;
+    volatile uint32_t *gmuCore = gCp.gmuCore;
+
+    if (__atomic_load_n(&gCp.slumbering, __ATOMIC_ACQUIRE)) {
+        if (!wakeFromSlumberLocked()) {
+            __atomic_store_n(&gCp.turnipRecoveringHw, false, __ATOMIC_RELEASE);
+            IOLockUnlock(gCp.lock);
+            return false;
+        }
+    }
+
+    if (gCp.preemptAllocated) {
+        gmuWr(gmuCore, kRegGmuPreemptKeepalive, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+
+    gpuWr(gpu, kRegRbbmInt0Mask, 0u);
+    gpuWr(gpu, kRegCpSqeCntl, 0u);
+
+    gpuWr(gpu, kRegRbbmGbifHalt, 1u);
+    for (unsigned i = 0; i < 5000u && !(gpuRd(gpu, kRegRbbmGbifHaltAck) & 1u); i++)
+        IODelay(10);
+    gpuWr(gpu, kRegGbifHalt, 1u);
+    for (unsigned i = 0; i < 5000u && !(gpuRd(gpu, kRegGbifHaltAck) & 1u); i++)
+        IODelay(10);
+    gpuWr(gpu, kRegGbifHalt, 3u);
+    for (unsigned i = 0; i < 5000u && ((gpuRd(gpu, kRegGbifHaltAck) & 3u) != 3u); i++)
+        IODelay(10);
+
+    if (gCp.ptLock)
+        IOLockLock(gCp.ptLock);
+    const uint32_t curFsr = rd32(smmu, gCp.cb0Off + 0x58u) & kSmmuFsrFaultMask;
+    if (curFsr) {
+        wr32(smmu, gCp.cb0Off + 0x08u, 1u);
+        wr32(smmu, gCp.cb0Off + 0x58u, curFsr);
+    }
+    if (gCp.turnipPrrPhys) {
+        wr32(smmu, kRegSmmuGfxPrrCfgLaddr, static_cast<uint32_t>(gCp.turnipPrrPhys & 0xFFFFFFFFULL));
+        wr32(smmu, kRegSmmuGfxPrrCfgUaddr, static_cast<uint32_t>(gCp.turnipPrrPhys >> 32));
+        wr32(smmu, gCp.cb0Off + 0x04u, rd32(smmu, gCp.cb0Off + 0x04u) | kSmmuCbActlrPrrBit);
+    }
+    syncCb0TlbAllLocked();
+    if (gCp.ptLock)
+        IOLockUnlock(gCp.ptLock);
+
+    gpuWr(gpu, kRegRbbmSwResetCmd, 1u);
+    (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+    IODelay(200);
+    gpuWr(gpu, kRegRbbmSwResetCmd, 0u);
+    (void)gpuRd(gpu, kRegRbbmSwResetCmd);
+    IODelay(200);
+    /* Make sure a stuck preemption request from the failed switch does not
+     * survive recovery (STOP is edge-triggered by firmware). */
+    gpuWr(gpu, kRegCpCtxSwitchCntl, 0u);
+    gpuWr(gpu, kRegCpCtxSwitchPrivNs, 0u);
+    gpuWr(gpu, kRegCpCtxSwitchPrivNs + 1u, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    bool ok = programA740HwAndRingLocked(gpu, smmu, gmuCore, true);
+    if (ok && gCp.zapLoaded) {
+        uint32_t secWords[2] = { pm4Type7(0x66u, 1u), 0u };
+        ok = ringSubmitAndWait(gpu, smmu, secWords, 2u, "TURNIP_REC_SECURE_0");
+    }
+
+    if (ok) {
+        if (gCp.preemptAllocated)
+            gCp.preemptReady = primeRing0ForTurnipLocked(gpu, smmu, "TURNIP_REC_PRIME");
+        const uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
+        if (stale)
+            gpuWr(gpu, kRegRbbmIntClearCmd, stale);
+        gpuWr(gpu, kRegRbbmInt0Mask, kRbbmInt0MaskTurnip);
+        if (outGpuTicks) *outGpuTicks = readAlwaysOnRawLocked();
+        if (outCpuAbs) *outCpuAbs = mach_absolute_time();
+        if (outRing0Wptr) *outRing0Wptr = gCp.wptr[0];
+        __atomic_add_fetch(&gCp.recoveries, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gCp.suspends, 1ULL, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&gCp.recoveryEpoch, 1u, __ATOMIC_RELEASE);
+        IOLog("[x1e-gpu] TurnipMetal HW recovery succeeded (reason=%s, preempt=%d, r0wptr=%u)\n",
+              reason ? reason : "unknown", gCp.preemptReady ? 1 : 0, gCp.wptr[0]);
+    } else {
+        const uint32_t stale = gpuRd(gpu, kRegRbbmInt0Status);
+        if (stale)
+            gpuWr(gpu, kRegRbbmIntClearCmd, stale);
+        gpuWr(gpu, kRegRbbmInt0Mask, kRbbmInt0MaskTurnip);
+        __atomic_add_fetch(&gCp.recoveryFailures, 1ULL, __ATOMIC_RELAXED);
+        IOLog("[x1e-gpu] TurnipMetal HW recovery FAILED (reason=%s)\n",
+              reason ? reason : "unknown");
+    }
+
+    __atomic_store_n(&gCp.turnipRecoveringHw, false, __ATOMIC_RELEASE);
+    IOLockUnlock(gCp.lock);
+    return ok;
 }

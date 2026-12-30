@@ -38,6 +38,8 @@ uint32_t x1eGpuGetR1PaceMs();
 void x1eGpuSetR1PaceMs(uint32_t ms);
 uint32_t x1eGpuGetR1DepthLimit();
 void x1eGpuSetR1DepthLimit(uint32_t limit);
+uint32_t x1eGpuGetAppInflightCap();
+void x1eGpuSetAppInflightCap(uint32_t cap);
 void x1eGpuGetR1Stats(X1ER1Stats *out);
 void x1eGpuPaceR1(const X1ER1Pace &pace);
 
@@ -61,6 +63,7 @@ struct X1ERawDiag {
     uint64_t extensions;
     uint64_t extendedSuccess;
     uint64_t waitPeakUs;
+    uint64_t proceeded;
 };
 struct X1ERawStats {
     uint64_t batches, fromR0, fromR1, us, errors, incomplete;
@@ -111,6 +114,7 @@ struct X1EGpuPreemptStats {
     bool     allocated;
     bool     active;
     bool     dead;
+    bool     ib1List;
     uint32_t loadedRing;
     bool     armed;
     uint32_t agingUs;
@@ -129,6 +133,8 @@ void     x1eGpuSetPreemptMode(uint32_t mode);
 uint32_t x1eGpuGetPreemptMode();
 void     x1eGpuSetPreemptAgingUs(uint32_t us);
 uint32_t x1eGpuGetPreemptAgingUs();
+void     x1eGpuSetPreemptIb1List(bool enable);
+bool     x1eGpuGetPreemptIb1List();
 void     x1eGpuSetScanoutUbwcEnabled(bool enabled);
 bool     x1eGpuGetScanoutUbwcEnabled();
 void     x1eGpuGetPtStats(uint32_t *outUsed, uint32_t *outMax, uint64_t *outL2Blocks);
@@ -179,5 +185,22 @@ bool     x1eGpuTryEnterSlumber(bool forceWaitIdle);
 bool     x1eGpuWakeFromSlumber();
 void     x1eGpuPrepareForSystemSleep();
 void     x1eGpuResumeFromSystemSleep();
+
+// Phase 2 (x1e-native-metal=2): TurnipMetal kernel core hardware primitives
+bool     x1eGpuIsTurnipMode();
+uint64_t x1eGpuReadAlwaysOnRaw();
+IOReturn x1eGpuTurnipTlbFlush(uint64_t iova, uint64_t bytes);
+bool     x1eGpuTurnipTlbStill();
+IOReturn x1eGpuTurnipTlbSettle();
+void     x1eGpuTurnipSmmuFaultDisable();
+IOReturn x1eGpuTurnipSetPrr(uint64_t phys);
+IOReturn x1eGpuTurnipPowerAcquire(bool *outWokeFromSlumber, uint64_t *outGpuTicks, uint64_t *outCpuAbs);
+void     x1eGpuTurnipPowerRelease();
+bool     x1eGpuTurnipPowerAwake();
+bool     x1eGpuTurnipIrqEnabled();
+void     x1eGpuTurnipLogSwitchTimeout(unsigned fromRing, unsigned targetRing,
+                                      uint32_t nudgeCount, uint64_t elapsedUs,
+                                      uint32_t swWptr);
+bool     x1eGpuTurnipRecoverHw(const char *reason, uint64_t *outGpuTicks, uint64_t *outCpuAbs, uint32_t *outRing0Wptr);
 
 #endif // X1E_ADRENO_CP_H

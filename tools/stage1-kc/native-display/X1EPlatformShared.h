@@ -52,6 +52,14 @@ struct X1EPlatformShared {
     // Stage N (CDSP NPU): DDR bandwidth floor & shared RSC/RPMh serialization
     volatile uint32_t cdspActiveCount;
     IOLock *rpmhLock;
+
+    // ASUS 27.3 TurnipMetal sync: tail-appended fields used by the imported
+    // native-gpu/ Turnip kernel adapter (X1EPowerContract.h, X1EAdrenoGmu.cpp).
+    // Appending preserves the offsets of all earlier members.
+    volatile uint32_t sleepQuiesceMask;
+    volatile uint32_t sleepPhase;
+    volatile uint32_t gpuThermalPressure;
+    volatile int32_t  gpuTempDeciC;
 };
 
 static inline X1EPlatformShared *x1ePlatformShared()

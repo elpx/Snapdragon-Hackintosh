@@ -1,8 +1,16 @@
-# ASUS Vivobook S15 task TODO (updated 2026-12-27)
+# ASUS Vivobook S15 task TODO (updated 2026-12-30)
 
 > 自验证优先：只把能在本机通过日志/探针/构建结果验证的修复列入执行项；需要用户登录桌面或上游未修复的项目单独标注为阻塞。
 
 ## Active / completed self-verifiable fixes
+
+- [x] **TurnipMetal v2（`x1e-native-metal=2`）ASUS 适配与预抢占稳定性修复（2026-12-30 实测通过）**
+  - 移植：从 `iicto/Snapdragon-Hackintosh` 导入 `native-gpu` Turnip 内核适配，同时同步 `iicto/TurnipMetal-X1E` 2026-12-30 的 `kernel/` 核心修复（`GpuResidency/GpuScheduler/GpuSpace/ArmSmmu4K`）与新版 `X1EAdrenoRings.h`；保留 ASUS `X1ECpuMetal` 日志与 `X1EAdrenoProbe` 热重启行为。新增菜单项 `macos-turnip`（`x1e-native-metal=2 x1e-gpu-slumber=0`，987/1000 字节；默认仍 `macos`）、`tools/install-macos-turnip.sh`，并在 `NOTICE` 补充 MIT/BSD 归属。
+  - 用户态：`TurnipMetal.bundle` 由 `iicto/TurnipMetal-X1E` `1f2d396` 使用 macOS 26.1 SDK 构建；bundle SHA-256 `7343800e90d1757057f8abc25ba9249d788e5da0fc22a837d67eac3e4a4ca28d`，`libAdrenoCompiler.dylib` `5711306f02b60748717b4cc8a4d28d8142bd5e87ebe9afa526a34e2c3fe28d47`；安装至 `/Library/GPUBundles/TurnipMetal.bundle` 与 `/System/Library/Caches/TurnipMetal/libAdrenoCompiler.dylib`，与 mode 1 共存。
+  - ASUS 关键修复：① 大块 `TurnipHwState`/`GmuBringupState` 改惰性 `new`，修复 `IOMallocZero` 漏掉 `GpuDevice::asked_last_`/`next_id_` 与 `GpuScheduler` 尾指针导致 mode 2 首启卡死/过热；② `kc_build_x1e.py` best-fit `__DATA` 分配，`build-kc-x1e.sh` 按 `__DATA` 降序排 native 并保 `X1ENVMeBlock` 在 `X1EWifi` 前；③ 4 环抢占修复：源环空闲时 STOP 前先入队/flush `BOTH->IFPC on->YIELD`，armed 时源环 `submit` 返回 `kIOReturnBusy`、禁止 STOP 期间刷 wptr，写 STOP 前等 `GPU_GMU_CX_GMU_RPMH_POWER_STATE` ACTIVE，完成切换后延后一次 look（200 µs watchdog）并避开 pending `CP_SW`，100 ms 未完成则重写 CNTL `0->0x341`，恢复时清零 CNTL/PRIV_NON_SECURE；④ FSR 只认 fault 位 `0xC00001FE`（忽略 FORMAT=2 `0x400`），消除假 page fault；⑤ 实现 `armWatchdog` 与 `X1ETurnipStats`/`X1ETurnipRings` 遥测。
+  - 构建/部署：Ubuntu asus2 `build/26C60/build-20261230-turnip13.log`，`verify_fileset_layout PASS (109 members, 15 native kexts, 477413 chained pointers)`；KC SHA-256 `9cc3f96f7963d52b2cb8ad230eb808699295f254f3e7ac0c9b13de76702826c5`，ADT `a5424c8e941e36dce6c4eb38acedf89c599de036df12e28de29f8690bc5c054e`，trustcache `db954a440fb679b391a2d49fd6778de236b4bd48e1f80354b4ec8b94aa138852` 未变，gpuaddon `3fea33ded5d8c849cc59f67021caf726d09b056af51b931fadca8850a20fab6b` 未变；备份 `build/esp-backup/full-ESP-20261230-*`/`gpt-*`；仅一次性 `BootNext=0002`，`BootOrder` 保持 `0000,0001`。
+  - 真机验证（asus2，slumber=0）：`metal-conformance` 358/358 通过；`metal-bench`+`metal-rays` 并发、以及 `metal-conformance`+`metal-bench`+`metal-rays` 三进程并发均无失败、`X1EGpuResets=0`、无 timeout/recovery/page fault；klog 环 `build/logs/xnu-klog-20261230-turnip-run7.txt` 0 次 timeout/recovery。mode 1 默认 `macos` 回归：`X1EGpuResets=0`、`X1EGpuPreempt trig=116 comp=115`、slumber `entries=5 wakes=5 fail=0`、`metal-conformance commands` 9/9 PASS；宿主测试 `test_gpu_adaptive_caps/app_pacing/dcvs_wave3/preempt_a6/ring_deps/route2/slumber/wait_telemetry/watchdog`、`test_update.py`、`test_uefi_rtc_offset.py`、`check-bootargs-len.py`、`check-asus-env.sh` 通过。ESP 默认已恢复 `macos`，asus2 留在 macOS mode 1（`pmset sleep 0` + `caffeinate`）。
+  - 回退：保持 ESP `default = "macos"` 即回 mode 1；`sudo tools/install-macos-turnip.sh --uninstall` 移除 Turnip 用户态（保留 mode 1）；旧 KC 用 `build/esp-backup/full-ESP-*`/`UniXNU-*` 恢复。文档已同步至 `docs/{zh-CN,zh-TW,en}/asus-vivobook-s15.md` 与三语 README。
 
 - [x] **Weather / VFX `Depth32Float_Stencil8` mip 纹理崩溃（GPU bundle）**
   - Root cause: `newTextureWithDescriptor:` rejected TILE6_3 depth/stencil mip pyramids (`tiled63_depth_mips_unsupported`), VFX then hit `TexturePool.swift:62 Fatal error: Unable to allocate render target`.

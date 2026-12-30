@@ -17,5 +17,12 @@ file's header or in the upstream project, for example:
   Ath12kWifi-x1e-overlay.patch against 61c3fac), built as a separate component
   under its own license; tools/stage5-wifi/prepare-ath12k.sh fetches upstream
   and applies them
+- tools/stage1-kc/native-gpu/X1ETurnipHw.*, X1EAdrenoRings.h and
+  turnip-kernel/: TurnipMetal gpu_abi v2 kernel core and Adreno X1-85 four-ring
+  adapter (BSD-2-Clause-Patent; from yzddmr6/TurnipMetal and
+  iicto/TurnipMetal-X1E via iicto/Snapdragon-Hackintosh unified-20261226),
+  including ArmSmmu4K (MIT, see its LICENSE/README). The TurnipMetal.bundle
+  user-space driver is built separately from iicto/TurnipMetal-X1E and is not
+  distributed in this repository.
 
 No Apple, Qualcomm, Lenovo or ASUS binaries are included or licensed here.

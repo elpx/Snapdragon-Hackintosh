@@ -276,13 +276,15 @@ keystore_out = Path(sys.argv[28]).resolve()
 
 record = json.JSONDecoder().raw_decode(recipe_path.read_text())[0]
 
-def compile_obj(src_path: Path, obj_path: Path, extra_flags=None, is_c: bool = False):
+def compile_obj(src_path: Path, obj_path: Path, extra_flags=None, is_c: bool = False, cpp_std: str = None):
     cmd, args, idx = [], record["arguments"], 0
     while idx < len(args):
         val = args[idx]
         if val == record["file"]:
             if is_c:
                 cmd += ["-x", "c", "-std=gnu11"]
+            elif cpp_std:
+                cmd += [f"-std={cpp_std}"]
             cmd.append(str(src_path))
         elif val == "-o":
             cmd += ["-o", str(obj_path)]
@@ -291,6 +293,8 @@ def compile_obj(src_path: Path, obj_path: Path, extra_flags=None, is_c: bool = F
             idx += 1
         elif val == "-Xclang" and args[idx + 1].startswith("-W"):
             idx += 1
+        elif cpp_std and not is_c and val.startswith("-std="):
+            pass
         elif is_c and (val.startswith("-std=") or val in ("-fapple-kext", "-fno-exceptions", "-fno-rtti", "-fcheck-new", "-fno-use-cxa-atexit", "-faligned-allocation") or val.startswith("-stdlib=")):
             pass
         elif is_c and val == "-x":
@@ -831,12 +835,32 @@ if not gpu_fw_c.exists():
         parts.append("};\n")
     gpu_fw_c.write_text("".join(parts))
 
+gpu_turnip_hw_src = gpu_probe_dir / "X1ETurnipHw.cpp"
+gpu_turnip_hw_obj = gpu_probe_out / "X1ETurnipHw.o"
+turnip_root = gpu_probe_dir / "turnip-kernel"
+turnip_kern_dir = turnip_root / "kernel"
+turnip_smmu_dir = turnip_kern_dir / "ArmSmmu4K"
+turnip_inc_flags = [f"-I{gpu_probe_dir}", f"-I{turnip_kern_dir}", f"-I{turnip_smmu_dir}", f"-I{turnip_root}"]
+
 compile_obj(gpu_probe_src, gpu_probe_obj, extra_flags=[f"-I{gpu_probe_dir}"])
 compile_obj(gpu_gmu_src, gpu_gmu_obj, extra_flags=[f"-I{gpu_probe_dir}"])
-compile_obj(gpu_cp_src, gpu_cp_obj, extra_flags=[f"-I{gpu_probe_dir}"])
+compile_obj(gpu_cp_src, gpu_cp_obj, extra_flags=turnip_inc_flags)
 compile_obj(gpu_svc_src, gpu_svc_obj, extra_flags=[f"-I{gpu_probe_dir}"])
+compile_obj(gpu_turnip_hw_src, gpu_turnip_hw_obj, extra_flags=turnip_inc_flags, cpp_std="gnu++20")
 compile_obj(gpu_fw_c, gpu_fw_obj, is_c=True)
-(gpu_probe_out / "objects.json").write_text(json.dumps([str(gpu_probe_obj), str(gpu_gmu_obj), str(gpu_cp_obj), str(gpu_svc_obj), str(gpu_fw_obj)], indent=2) + "\n")
+
+gpu_probe_objs = [str(gpu_probe_obj), str(gpu_gmu_obj), str(gpu_cp_obj), str(gpu_svc_obj), str(gpu_turnip_hw_obj), str(gpu_fw_obj)]
+for smmu_c in sorted(turnip_smmu_dir.glob("*.c")):
+    smmu_o = gpu_probe_out / f"turnip_{smmu_c.stem}.o"
+    compile_obj(smmu_c, smmu_o, extra_flags=[f"-I{turnip_smmu_dir}"], is_c=True)
+    gpu_probe_objs.append(str(smmu_o))
+for tk_name in ("GpuCache", "GpuDevice", "GpuMemory", "GpuResidency", "GpuScheduler", "GpuSpace", "GpuSurfaceCache", "GpuUserClient", "GpuWindows"):
+    tk_src = turnip_kern_dir / f"{tk_name}.cpp"
+    tk_obj = gpu_probe_out / f"turnip_{tk_name}.o"
+    compile_obj(tk_src, tk_obj, extra_flags=turnip_inc_flags, cpp_std="gnu++20")
+    gpu_probe_objs.append(str(tk_obj))
+
+(gpu_probe_out / "objects.json").write_text(json.dumps(gpu_probe_objs, indent=2) + "\n")
 (gpu_probe_out / "X1EAdrenoProbe.json").write_text(json.dumps({
     "name": "X1EAdrenoProbe",
     "bundle": "com.x1e.driver.AdrenoProbe",
@@ -845,9 +869,12 @@ compile_obj(gpu_fw_c, gpu_fw_obj, is_c=True)
     "start": "_x1e_adreno_probe_start",
     "stop": "_x1e_adreno_probe_stop",
     "libraries": {
+        "com.apple.iokit.IOSurface": "1.0",
+        "com.apple.kpi.bsd": "18.0.0",
         "com.apple.kpi.iokit": "18.0.0",
         "com.apple.kpi.libkern": "18.0.0",
         "com.apple.kpi.mach": "18.0.0",
+        "com.apple.kpi.private": "18.0.0",
         "com.apple.kpi.unsupported": "18.0.0"
     },
     "personalities": {
@@ -1218,11 +1245,23 @@ fi
 if [[ "${X1E_USB4_U1:-0}" == 1 ]]; then
   EXTRA_NATIVE+=("$USB4_OUT/X1EUsb4.json")
 fi
+# Keep the --native list ordered by descending __DATA footprint so the best-fit
+# allocator in kc_build_x1e.py packs the fragmented stock 26C60 __DATA holes
+# (AdrenoProbe ~82 KiB after its two lazy states, Bluetooth 64 KiB, CdspNpu 50 KiB,
+# GopDisplay 38 KiB ...). X1ENVMeBlock exports x1e_klog_flush_now for Wi-Fi, so it
+# stays before X1EWifi; its 0x100-byte __DATA slot fits a tiny hole.
+NATIVE_JSONS=("$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$NVME_OUT/X1ENVMeBlock.json" "$BT_OUT/X1EBluetooth.json")
+[[ "$DARWIN_VERSION" == 27.3.0 ]] && NATIVE_JSONS+=("$CDSP_OUT/X1ECdspNpu.json")
+NATIVE_JSONS+=("$DISP_OUT/X1EGopDisplay.json" "$WIFI_OUT/X1EWifi.json")
+[[ "${X1E_USB4_U1:-0}" == 1 ]] && NATIVE_JSONS+=("$USB4_OUT/X1EUsb4.json")
+[[ -n "${X1E_CAMERA_LINUX:-}" ]] && NATIVE_JSONS+=("$CAMERA_OUT/X1ECamera.json")
+NATIVE_JSONS+=("$USB_OUT/X1EUsbXhci.json" "$HID_OUT/X1EI2CHID.json" "$EAN_OUT/X1EEAN.json" "$NET_OUT/X1EEthernet.json" \
+  "$METAL_OUT/X1ECpuMetal.json" "$KEYSTORE_OUT/X1EKeyStore.json" "$AES_OUT/X1ESoftwareAES.json")
 SEGADDRS_JSON="$SEG_JSON" DVM_DIR="$DVM" \
   python3 "$ROOT/tools/stage1-kc/kc_build_x1e.py" \
   "$KC27_BIN" "$KC_KERNEL" "$KC_OUT" \
   --keep "${KEEP_KEXTS[@]}" "${EXTRA_DI[@]}" \
-  --native "$AES_OUT/X1ESoftwareAES.json" "$EAN_OUT/X1EEAN.json" "$NVME_OUT/X1ENVMeBlock.json" "$NET_OUT/X1EEthernet.json" "$DISP_OUT/X1EGopDisplay.json" "$METAL_OUT/X1ECpuMetal.json" "$HID_OUT/X1EI2CHID.json" "$USB_OUT/X1EUsbXhci.json" "$GPU_PROBE_OUT/X1EAdrenoProbe.json" "$WIFI_OUT/X1EWifi.json" "$BT_OUT/X1EBluetooth.json" "$KEYSTORE_OUT/X1EKeyStore.json" "${EXTRA_NATIVE[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
+  --native "${NATIVE_JSONS[@]}" > "$WORK/kc-build${KCONF_SUFFIX}.log" 2>&1
 
 grep -E "Unresolv|Error|not defined|lack|wrote|Traceback|vtable slot|conflict" "$WORK/kc-build${KCONF_SUFFIX}.log" | cut -c1-240 || true
 if [[ "$DARWIN_VERSION" == 27.3.0 ]] && grep -Eq ': [1-9][0-9]* problem slots' "$WORK/kc-build${KCONF_SUFFIX}.log"; then

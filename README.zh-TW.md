@@ -65,6 +65,7 @@ macOS 位於內建 NVMe 上獨立的 APFS/iSC 分割區。既有 Ubuntu、Window
 | --- | :---: | --- |
 | Oryon CPU、3 叢集 12 核 | 實測 | 已進入 macOS 使用者空間與 WindowServer |
 | Adreno X1-85 GPU Native | 實測 | 預設第 1 項已可穩定進桌面，圖形加速可用 |
+| TurnipMetal v2（`x1e-native-metal=2`） | 實測（選單項目，非預設） | 新增 `macos-turnip` 開機項目（`x1e-gpu-slumber=0`，987/1000 位元組）與 `tools/install-macos-turnip.sh`；asus2 實測 `metal-conformance` 358/358、並行 `metal-bench`+`metal-rays` 0 recovery、`X1EGpuResets=0`；預設仍為 mode 1，詳見 [ASUS 說明](docs/zh-TW/asus-vivobook-s15.md) |
 | 32 GB 記憶體 | 實測 | 系統資訊顯示 32 GB |
 | 2880×1620 OLED 與顯示模式 | 實測 | 物理面板 2880×1620@120；預設 1440×810 精確 2× HiDPI（2880×1620 backing、120 Hz），並保留原生 2880×1620 1×；非整數縮放 1600×900 及其他非原生模式已移除 |
 | 可見裝置名稱與 CPU 品牌 | 實測 | 「關於本機」大標題與系統資訊「晶片」已顯示 ASUS Vivobook S 15 / Qualcomm Snapdragon X Elite X1E-78-100；相容性機型為無瀏海的 MacBookPro17,1 |
@@ -116,6 +117,7 @@ tools/check-asus-env.sh
 | [tools/stage1-kc/](tools/stage1-kc/) | X1E 原生 kext 與 ASUS 音訊/相機/輸入/USB 適配 |
 | [tools/qemu-apfs-*.sh](tools/) | Linux 上經 QEMU 離線讀寫 APFS 的工具 |
 | [tools/apfs-repair-cloneinfo.py](tools/apfs-repair-cloneinfo.py) | 修復離線寫入後的 Data 卷 `cloneinfo_xid` |
+| [tools/install-macos-turnip.sh](tools/install-macos-turnip.sh) | 在 macOS 安裝/移除 `TurnipMetal.bundle`（`x1e-native-metal=2`，保留 mode 1 bundle） |
 | [tools/build-xnucpu-metal-linux.py](tools/build-xnucpu-metal-linux.py) | 在 Linux 建置 `XnuCpuMetal.bundle` 的 arm64/arm64e slice |
 | [tools/stage4-native-metal/build-bundle-linux.py](tools/stage4-native-metal/build-bundle-linux.py) | 在 Linux 重建 Metal 前端，並可選用啟用 Photos Color XR |
 | [tools/stage4-native-metal/link-bundle-linux.py](tools/stage4-native-metal/link-bundle-linux.py) | 以 cctools 在 Linux 連結並簽署原生 Adreno Metal 外掛 |

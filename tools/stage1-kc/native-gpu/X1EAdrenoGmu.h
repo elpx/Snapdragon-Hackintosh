@@ -6,6 +6,7 @@
 #ifndef X1E_ADRENO_GMU_H
 #define X1E_ADRENO_GMU_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // Runs Stage 4.3a after Stage 4.2 has powered GPU_CX_GDSC and started
@@ -34,6 +35,19 @@ struct X1EGpuDcvsStats {
     uint64_t wakeBoosts;
 };
 void x1eGmuGetDcvsStats(X1EGpuDcvsStats *out);
+
+struct X1EGpuPowerStats {
+    uint32_t effMode;
+    uint32_t effSwapOpp;
+    uint32_t effAnimOpp;
+    int32_t  effSlumberMode;
+    uint32_t effSlumberMs;
+    uint32_t avgActiveMHz;
+    uint64_t dcvsTicks;
+    uint64_t oppTimeNs[14];       // index 0 = GX slumber, 1..13 = OPP 1..13
+    uint64_t slumberBlocks[11];   // indexed by x1e_slumber::SlumberBlockReason
+};
+void x1eGmuGetPowerStats(X1EGpuPowerStats *out);
 bool x1eGmuReadBusyNs(uint64_t *total);
 uint32_t x1eGmuGetCurMHz();
 
@@ -43,6 +57,8 @@ bool     x1eGmuPowerUpFromSlumber(uint32_t wakeOpp, bool *outColdFallback = null
 bool     x1eGmuIsGxPowered();
 void     x1eGmuPreSystemSleep();
 void     x1eGmuPostSystemWake();
+bool     x1eGmuSystemSleepGateClocks(bool sleep);
+void     x1eGmuFormatRsccStats(char *buf, size_t len);
 
 struct X1EGpuFuseInfo {
     bool     fuseReadOk;
@@ -66,9 +82,14 @@ extern volatile int32_t gX1EGpuDcvsTarget;
 extern volatile int32_t gX1EGpuDcvsSwapOpp;
 extern volatile int32_t gX1EGpuAnimOpp;
 extern volatile int32_t gX1EGpuComputeBoost;
+extern volatile int32_t gX1EGpuLpmMaxOpp;
 extern volatile int32_t gX1EDdrBwFloor;
 extern volatile int32_t gX1EGpuSlumberMode;
 extern volatile int32_t gX1EGpuSlumberMs;
+extern volatile int32_t gX1EGpuSleepClkGate;
+extern volatile int32_t gX1EGpuRsccSleep;
+extern volatile int32_t gX1EGpuSlumberExplicit;
+extern volatile int32_t gX1EGpuSlumberMsExplicit;
 extern volatile int32_t gX1EGpuOcMaxOpp;
 extern "C" volatile int32_t x1e_gpu_thermal_max_opp;
 

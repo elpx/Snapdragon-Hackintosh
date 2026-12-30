@@ -45,6 +45,7 @@ struct X1EDcvsSample {
     uint64_t busyNs;
     uint64_t swapDelta;
     bool     ringBusy;
+    bool     thermalPressure = false;
 };
 
 struct X1EDcvsDecision {
@@ -52,7 +53,16 @@ struct X1EDcvsDecision {
     bool     wakeBoosted;
     bool     swapFloorActive;
     bool     locked;
+    bool     pressureCapped = false;
 };
+
+static inline uint32_t clampBoostUnderThermalPressure(uint32_t curOpp, uint32_t wantOpp,
+                                                      bool thermalPressure)
+{
+    if (thermalPressure && wantOpp > curOpp + 1u)
+        return curOpp + 1u;
+    return wantOpp;
+}
 
 static inline uint32_t clampOpp(uint32_t opp, uint32_t lo, uint32_t hi)
 {
@@ -180,9 +190,140 @@ static inline X1EDcvsDecision x1eDcvsStep(const uint32_t *mhzTable, uint32_t opp
     }
 
     want = clampOpp(want, minOpp, maxOpp);
+    if (s.thermalPressure && want > cur + 1u) {
+        want = cur + 1u;
+        out.pressureCapped = true;
+    }
     out.wantOpp = want;
     return out;
 }
+
+// Effective mode values mirror x1e_power::EffectiveMode (0=perf, 1=eff, 2=lowpwr)
+// to keep X1EGpuDcvsPolicy.h self-contained for standalone host tests.
+struct X1EGpuPowerKnobs {
+    uint32_t swapFloorOpp;
+    uint32_t animFloorOpp;
+    uint32_t inputFloorOpp;
+    uint32_t maxOppCeiling; // Hard upper OPP ceiling (Low-Power defaults to OPP 3 = 550 MHz)
+    int32_t  ddrFloor;
+    int32_t  slumberMode;
+    uint32_t slumberMs;
+    bool     allowMinOpp1;
+};
+
+static inline X1EGpuPowerKnobs resolvePowerProfileKnobs(uint32_t effectiveMode,
+                                                        uint32_t effMaxOpp,
+                                                        int32_t  rtSwapOpp,
+                                                        int32_t  rtAnimOpp,
+                                                        int32_t  rtDdrFloor,
+                                                        int32_t  rtSlumberMode,
+                                                        int32_t  rtSlumberMs,
+                                                        bool     explicitSlumberMode,
+                                                        bool     explicitSlumberMs,
+                                                        uint32_t lpmMaxOpp = 3u)
+{
+    const uint32_t safeSwap = (rtSwapOpp > 0) ? static_cast<uint32_t>(rtSwapOpp) : 0u;
+    const uint32_t safeAnim = (rtAnimOpp > 0) ? static_cast<uint32_t>(rtAnimOpp) : 0u;
+    const uint32_t baseMs   = (rtSlumberMs >= 100 && rtSlumberMs <= 10000)
+        ? static_cast<uint32_t>(rtSlumberMs) : 500u;
+
+    X1EGpuPowerKnobs out{};
+    if (effectiveMode == 0u) {
+        // AC / Performance: preserve exact mainline tuning.
+        out.swapFloorOpp  = safeSwap;
+        out.animFloorOpp  = safeAnim;
+        out.inputFloorOpp = effMaxOpp;
+        out.maxOppCeiling = effMaxOpp;
+        out.ddrFloor      = rtDdrFloor;
+        out.slumberMode   = rtSlumberMode;
+        out.slumberMs     = baseMs;
+        out.allowMinOpp1  = (rtSlumberMode > 0);
+        return out;
+    }
+
+    if (effectiveMode == 1u) {
+        // Battery / Efficiency: lower idle/swap/anim floors, release idle DDR floor,
+        // and enable runtime GX Slumber with a 200 ms threshold unless explicitly overridden.
+        out.swapFloorOpp  = (safeSwap > 2u) ? 2u : safeSwap; // <= 390 MHz
+        out.animFloorOpp  = (safeAnim > 4u) ? 4u : safeAnim; // <= 687 MHz
+        out.inputFloorOpp = (effMaxOpp > 6u) ? 6u : effMaxOpp; // <= 800 MHz
+        out.maxOppCeiling = effMaxOpp;
+        out.ddrFloor      = 0;
+        out.slumberMode   = explicitSlumberMode ? rtSlumberMode : 1;
+        out.slumberMs     = explicitSlumberMs ? baseMs : 200u;
+        out.allowMinOpp1  = true;
+        return out;
+    }
+
+    // Low-Power profile: tightest GPU/DDR floors, hard frequency ceiling (default OPP 3 = 550 MHz,
+    // keeping thermal cap strictly lower if active), and 150 ms Slumber entry.
+    const uint32_t capOpp = clampOpp(lpmMaxOpp, kMinSafeOpp, effMaxOpp);
+    out.maxOppCeiling = capOpp;
+    out.swapFloorOpp  = (safeSwap > 1u) ? 1u : safeSwap; // <= 300 MHz
+    out.animFloorOpp  = (safeAnim > 2u) ? 2u : safeAnim; // <= 390 MHz
+    if (out.swapFloorOpp > capOpp) out.swapFloorOpp = capOpp;
+    if (out.animFloorOpp > capOpp) out.animFloorOpp = capOpp;
+    out.inputFloorOpp = (capOpp > 4u) ? 4u : capOpp;
+    out.ddrFloor      = 0;
+    out.slumberMode   = explicitSlumberMode ? rtSlumberMode : 1;
+    out.slumberMs     = explicitSlumberMs ? baseMs : 150u;
+    out.allowMinOpp1  = true;
+    return out;
+}
+
+// Wave 1 (C2): Video playback cadence detector (inspired by A830Governor.h).
+// Suppresses artificial 800/1100 MHz desktop swap/animation floors during steady
+// 24/25/30/50/60 fps video playback (frame spacing 15..50 ms, low GPU busy < 45%)
+// while leaving 90 Hz UI animations (< 14 ms) and active user input untouched.
+struct X1EVideoCadenceTracker {
+    static constexpr uint64_t kMinVideoGapNs = 15000000ULL; // 15 ms (~66 fps upper bound)
+    static constexpr uint64_t kMaxVideoGapNs = 50000000ULL; // 50 ms (~20 fps lower bound)
+    static constexpr uint64_t kStaleGapNs    = 120000000ULL;
+    static constexpr uint32_t kEnterStreak   = 8u;
+
+    uint64_t lastSwapNs = 0ULL;
+    bool     hasLastSwap = false;
+    uint32_t slowStreak = 0u;
+    bool     active = false;
+
+    void reset()
+    {
+        slowStreak = 0u;
+        active = false;
+    }
+
+    bool observe(uint64_t nowNs, uint64_t swapDelta, uint32_t sampleBusyPct, bool inputActive)
+    {
+        if (inputActive || sampleBusyPct >= 50u) {
+            reset();
+            if (swapDelta > 0ULL) {
+                lastSwapNs = nowNs;
+                hasLastSwap = true;
+            }
+            return false;
+        }
+        if (swapDelta > 0ULL) {
+            if (hasLastSwap && nowNs >= lastSwapNs) {
+                const uint64_t gap = nowNs - lastSwapNs;
+                if (swapDelta == 1ULL && gap >= kMinVideoGapNs && gap <= kMaxVideoGapNs) {
+                    if (slowStreak < kEnterStreak)
+                        slowStreak++;
+                } else {
+                    slowStreak = 0u;
+                    active = false;
+                }
+            }
+            lastSwapNs = nowNs;
+            hasLastSwap = true;
+        } else if (hasLastSwap && nowNs >= lastSwapNs && (nowNs - lastSwapNs) > kStaleGapNs) {
+            reset();
+        }
+        if (slowStreak >= kEnterStreak && sampleBusyPct < 45u) {
+            active = true;
+        }
+        return active;
+    }
+};
 
 } // namespace x1e_dcvs
 

@@ -13,6 +13,7 @@
 //       + GMU branch clocks -> read-only probe GMU core / RSCC / CX_MISC status registers
 
 #include "X1EAdrenoGmu.h"
+#include "../native-display/X1EPowerContract.h"
 
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -537,6 +538,8 @@ class X1EAdrenoProbe : public IOService {
     OSDeclareDefaultStructors(X1EAdrenoProbe)
 public:
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
 private:
     static void probeThread(void *arg, wait_result_t);
     uint32_t fPowerMode = 3;
@@ -562,6 +565,8 @@ bool X1EAdrenoProbe::start(IOService *provider)
     PE_parse_boot_argn("x1e-gpu-probe", &enableProbe, sizeof(enableProbe));
     PE_parse_boot_argn("x1e-gpu-power", &powerMode, sizeof(powerMode));
     IOLog("[x1e-gpu] X1EAdrenoProbe starting (probe=%u power=%u)\n", enableProbe, powerMode);
+    const IOReturn pmRc = x1epower::join(this);
+    IOLog("[x1e-gpu] IOPower tree join -> %#x\n", pmRc);
     registerService();
     if (enableProbe) {
         fPowerMode = powerMode;
@@ -577,6 +582,20 @@ bool X1EAdrenoProbe::start(IOService *provider)
         }
     }
     return true;
+}
+
+void X1EAdrenoProbe::stop(IOService *provider)
+{
+    PMstop();
+    IOService::stop(provider);
+}
+
+IOReturn X1EAdrenoProbe::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice)
+{
+    (void)powerStateOrdinal;
+    (void)whatDevice;
+    /* GPU Slumber 与时钟门控已由 PreSleep/PostWake 协调器按严格依赖顺序执行，此处仅维护电源树节点状态 */
+    return kIOPMAckImplied;
 }
 
 extern "C" {

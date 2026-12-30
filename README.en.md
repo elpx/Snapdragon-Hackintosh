@@ -65,6 +65,7 @@ Legend: **measured** = verified on ASUS hardware; **built/simulated** = compiled
 | --- | :---: | --- |
 | Oryon CPU, 12 cores in 3 clusters | Measured | Reaches macOS user space and WindowServer |
 | Adreno X1-85 native GPU boot | Measured | Default entry 1 reaches the desktop with graphics acceleration |
+| TurnipMetal v2 (`x1e-native-metal=2`) | Measured (menu entry, not default) | Adds the `macos-turnip` entry (`x1e-gpu-slumber=0`, 987/1000 bytes) and `tools/install-macos-turnip.sh`; on asus2 `metal-conformance` passed 358/358, concurrent `metal-bench`+`metal-rays` had 0 recoveries, and `X1EGpuResets=0`; default remains mode 1, see [ASUS notes](docs/en/asus-vivobook-s15.md) |
 | 32 GB memory | Measured | System Information reports 32 GB |
 | 2880×1620 OLED and display modes | Measured | Physical 2880×1620@120 panel; default 1440×810 exact 2× HiDPI (2880×1620 backing, 120 Hz), plus native 2880×1620 1×; non-integer 1600×900 and other non-native modes were removed |
 | Visible device/CPU branding | Measured | The About This Mac title and System Information Chip field show ASUS Vivobook S 15 / Qualcomm Snapdragon X Elite X1E-78-100; the compatibility model is the notch-free MacBookPro17,1 |
@@ -115,6 +116,7 @@ tools/check-asus-env.sh
 | [tools/stage1-kc/](tools/stage1-kc/) | Native X1E kexts and ASUS audio/camera/input/USB adaptations |
 | [tools/qemu-apfs-*.sh](tools/) | Offline APFS read/write through QEMU on Linux |
 | [tools/apfs-repair-cloneinfo.py](tools/apfs-repair-cloneinfo.py) | Repairs the Data volume `cloneinfo_xid` after offline writes |
+| [tools/install-macos-turnip.sh](tools/install-macos-turnip.sh) | Installs/uninstalls `TurnipMetal.bundle` on macOS (`x1e-native-metal=2`, preserves the mode 1 bundle) |
 | [tools/build-xnucpu-metal-linux.py](tools/build-xnucpu-metal-linux.py) | Builds the arm64 and arm64e slices of `XnuCpuMetal.bundle` on Linux |
 | [tools/stage4-native-metal/build-bundle-linux.py](tools/stage4-native-metal/build-bundle-linux.py) | Rebuilds the Metal frontend on Linux and optionally enables Photos Color XR |
 | [tools/stage4-native-metal/link-bundle-linux.py](tools/stage4-native-metal/link-bundle-linux.py) | Links and signs the native Adreno Metal plugin on Linux with cctools |

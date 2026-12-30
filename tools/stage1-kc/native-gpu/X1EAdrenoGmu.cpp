@@ -13,6 +13,7 @@
 #include "X1EGpuSlumberPolicy.h"
 #include "X1EGpuTlbBatch.h"
 #include "X1EPlatformShared.h"
+#include "X1EPowerState.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -50,12 +51,21 @@ static constexpr IOPhysicalAddress kSmmuPhys     = 0x03DA0000ULL;
 static constexpr uint32_t          kSmmuBytes    = 0x40000u;
 static constexpr IOPhysicalAddress kPdcPhys      = 0x0B280000ULL;
 static constexpr uint32_t          kPdcBytes     = 0x10000u;
+static constexpr IOPhysicalAddress kGccGpuPhys   = 0x00171000ULL;
+static constexpr uint32_t          kGccGpuBytes  = 0x1000u;
 
 static constexpr uint32_t kGmuGpuDelta = 0x6A000u; // 0x03d6a000 - 0x03d00000
 static constexpr uint32_t kGmuChipId   = 0x07050001u; // X1-85 (C512v2)
 
-// GPUCC GX GDSCR offset
-static constexpr uint32_t kCcGxGdscr   = 0x905Cu;
+// GPUCC & GCC clock offsets for M3/R4.0 system sleep clock gating
+static constexpr uint32_t kCcDemetCbcr        = 0x900Cu;
+static constexpr uint32_t kCcGxGdscr          = 0x905Cu;
+static constexpr uint32_t kCcCxGdscr          = 0x9108u;
+static constexpr uint32_t kCcCxGmuCbcr        = 0x913Cu;
+static constexpr uint32_t kCcCxoCbcr          = 0x9144u;
+static constexpr uint32_t kCcHubCxIntCbcr     = 0x9148u;
+static constexpr uint32_t kGccMemnocGfxOff    = 0x010u;
+static constexpr uint32_t kGccDdrssGpuAxiOff  = 0x15Cu;
 
 // GPU register dword offsets (relative to 0x03d00000)
 static constexpr uint32_t kRegRbbmStatus   = 0x0210u;
@@ -92,6 +102,8 @@ static constexpr uint32_t kGmuGeneral10           = 0x1F9CFu;
 static constexpr uint32_t kGmuAoHostIntrClr       = 0x23B04u;
 static constexpr uint32_t kGmuAoHostIntrStatus    = 0x23B05u;
 static constexpr uint32_t kGmuAoHostIntrMask      = 0x23B06u;
+static constexpr uint32_t kGmuRsccControlReq      = 0x23B07u;
+static constexpr uint32_t kGmuRsccControlAck      = 0x23B08u;
 static constexpr uint32_t kGmuRbbmIntUnmaskedStat = 0x23B0Cu; // byte 0x8EC30
 static constexpr uint32_t kGmuAoGpuCxBusyMask     = 0x23B0Eu;
 static constexpr uint32_t kGmuAhbFenceCtrl        = 0x23B10u; // byte 0x8EC40
@@ -375,8 +387,19 @@ struct __attribute__((packed)) HfiBwTableMsg {
 
 // Retained global state so GMU SMMU tables and buffers stay pinned for boot lifetime
 struct GmuBringupState {
-    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc;
+    MmioWin gpu, rscc, gmuCore, cxMisc, smmu, pdc, gpucc, gccGpu;
     volatile uint32_t *gpuccVa = nullptr;
+    bool sleepClksGated = false;
+    bool rsccStopped = false;
+    uint64_t rsccStopOk = 0;
+    uint64_t rsccStopFail = 0;
+    uint64_t rsccStartOk = 0;
+    uint64_t rsccStartFail = 0;
+    uint32_t rsccLastStatus0 = 0;
+    uint32_t rsccLastAck = 0;
+    bool cxGdscHwSet = false;
+    uint32_t cxGdscSaved = 0;
+    uint32_t cxGdscSleepVal = 0;
     PageTableArena pt;
     GmuBuf icache, dummy, debug, log, hfi;
     uint32_t hfiSeq = 0;
@@ -392,6 +415,8 @@ struct GmuBringupState {
     volatile bool     dcvsEnabled = false;
     volatile bool     systemSleeping = false;
     volatile uint32_t dcvsWaitToken = 0u;
+    volatile uint32_t dcvsWakePending = 0u;
+    volatile uint32_t dcvsLongSleep = 0u;
     volatile uint32_t curOpp = 11u;
     volatile uint32_t curBwIdx = 8u;
     volatile uint32_t minOpp = 1u;
@@ -405,12 +430,38 @@ struct GmuBringupState {
     volatile uint64_t swapCount = 0;
     volatile uint64_t computeCount = 0;
 
+    // Power observability: OPP residency (0 = GX slumber, 1..13 = active OPPs) & Slumber blockers
+    volatile uint64_t dcvsTicks = 0;
+    uint64_t          oppTimeNs[kNumGpuOpps] = {};
+    uint64_t          slumberBlockCounts[x1e_slumber::kBlockCount] = {};
+    volatile uint32_t lastEffMode = 0u;
+    volatile uint32_t lastEffSwapOpp = 6u;
+    volatile uint32_t lastEffAnimOpp = 10u;
+    volatile int32_t  lastEffSlumberMode = 0;
+    volatile uint32_t lastEffSlumberMs = 500u;
+
     // Route 2: QFPROM speed-bin & cmd-db OPP voltage bounds
     X1EGpuFuseInfo    fuseInfo{};
     volatile uint32_t cmdDbMaxOpp = 11u;
     volatile uint32_t fuseSafeMaxOpp = 11u;
 };
-static GmuBringupState gGmu;
+
+/* Keep GmuBringupState out of the kext's packed __DATA; zero-init plus these non-zero defaults matches the static object. */
+static GmuBringupState *gGmuPtr = nullptr;
+
+static GmuBringupState *gmuState()
+{
+    GmuBringupState *p = __atomic_load_n(&gGmuPtr, __ATOMIC_ACQUIRE);
+    if (p)
+        return p;
+    /* Value-init matches the former static object's zeroing and non-zero defaults. */
+    p = new GmuBringupState();
+    if (!p)
+        return nullptr;
+    __atomic_store_n(&gGmuPtr, p, __ATOMIC_RELEASE);
+    return p;
+}
+#define gGmu (*gmuState())
 
 // ---------------------------------------------------------------------------
 // Step 1: Program GPU SMMU Bank 1 / ASID 1 / SMR[2] -> GMU SID 5
@@ -1218,15 +1269,28 @@ static bool voteGpuOpp(uint32_t oppIdx, uint32_t minBwIdx = 0u)
 
 static void sleepDcvsSliceMs(uint32_t ms)
 {
+    const bool longSleep = (ms > 10u);
+    if (longSleep)
+        __atomic_store_n(&gGmu.dcvsLongSleep, 1u, __ATOMIC_SEQ_CST);
     uint64_t deadline = 0;
     clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
     assert_wait_deadline(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)),
                          THREAD_UNINT, deadline);
+    if (__atomic_exchange_n(&gGmu.dcvsWakePending, 0u, __ATOMIC_SEQ_CST) != 0u) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        if (longSleep)
+            __atomic_store_n(&gGmu.dcvsLongSleep, 0u, __ATOMIC_RELEASE);
+        return;
+    }
     thread_block(THREAD_CONTINUE_NULL);
+    __atomic_store_n(&gGmu.dcvsWakePending, 0u, __ATOMIC_RELEASE);
+    if (longSleep)
+        __atomic_store_n(&gGmu.dcvsLongSleep, 0u, __ATOMIC_RELEASE);
 }
 
 static void wakeupDcvsThread()
 {
+    __atomic_store_n(&gGmu.dcvsWakePending, 1u, __ATOMIC_SEQ_CST);
     thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&gGmu.dcvsWaitToken)));
 }
 
@@ -1238,7 +1302,7 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint32_t wakeOpp = 6u; // 800 MHz wake boost target
     uint32_t targetPct = 50u; // Balanced target: ramp quickly under load, let idle/light desktop downclock
     uint32_t swapFloorOpp = 6u; // 800 MHz floor during passive desktop swaps; HID input boosts to maxOpp
-    PE_parse_boot_argn("x1e-gpu-dcvs-min", &minOpp, sizeof(minOpp));
+    const bool explicitMinBootArg = PE_parse_boot_argn("x1e-gpu-dcvs-min", &minOpp, sizeof(minOpp));
     PE_parse_boot_argn("x1e-gpu-dcvs-max", &maxOpp, sizeof(maxOpp));
     PE_parse_boot_argn("x1e-gpu-dcvs-target", &targetPct, sizeof(targetPct));
     PE_parse_boot_argn("x1e-gpu-dcvs-swap-opp", &swapFloorOpp, sizeof(swapFloorOpp));
@@ -1297,24 +1361,24 @@ static void gpuDcvsThread(void *, wait_result_t)
     uint32_t slumberFails = 0;
 
     x1e_dcvs::X1EDcvsState dcvsState = {};
+    x1e_dcvs::X1EVideoCadenceTracker videoCadence = {};
     dcvsState.curOpp = cur;
     dcvsState.idleSinceNs = startNs;
+    uint32_t nextSleepMs = 10u;
 
     for (;;) {
-        sleepDcvsSliceMs(10u); // P-2: 10 ms period aligned with 90 Hz (11.11 ms) frame budget
+        sleepDcvsSliceMs(nextSleepMs); // P-2: 10 ms when active; 50-500 ms event-woken when Slumbering/idle
+        nextSleepMs = 10u;
 
         const bool isSleeping = __atomic_load_n(&gGmu.systemSleeping, __ATOMIC_ACQUIRE);
-        const bool isSlumbering = x1eGpuIsSlumbering();
         if (isSleeping) {
-            if (isSlumbering)
-                continue;
-            // Ensure slumber during system sleep transitions if not already collapsed
-            if (x1eGpuTryEnterSlumber(true)) {
-                cur = 0u;
-                __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
-            }
+            /* 系统休眠交接期由 PM 协调线程统一进 Slumber，DCVS 线程禁止抢 gCp.lock，并拉长休眠轮询至 500 ms */
+            nextSleepMs = x1e_slumber::dcvsSleepMs(true, true, 0ULL, false, true);
+            cur = 0u;
+            __atomic_store_n(&gGmu.busyPct, 0u, __ATOMIC_RELAXED);
             continue;
         }
+        const bool isSlumbering = x1eGpuIsSlumbering();
 
         const uint64_t act = __atomic_load_n(&gGmu.activityCount, __ATOMIC_RELAXED);
         const uint64_t swap = __atomic_load_n(&gGmu.swapCount, __ATOMIC_RELAXED);
@@ -1336,6 +1400,11 @@ static void gpuDcvsThread(void *, wait_result_t)
         lastT = now;
         if (!dtNs) continue;
 
+        __atomic_add_fetch(&gGmu.dcvsTicks, 1ULL, __ATOMIC_RELAXED);
+        const uint64_t sliceNs = (dtNs <= 5000000000ULL) ? dtNs : 0ULL;
+        const uint32_t resIdx = isSlumbering ? 0u : ((cur < kNumGpuOpps) ? cur : kMaxSafeOpp);
+        gGmu.oppTimeNs[resIdx] += sliceNs;
+
         int32_t rtLock = __atomic_load_n(&gX1EGpuOppLock, __ATOMIC_RELAXED);
         int32_t rtTarget = __atomic_load_n(&gX1EGpuDcvsTarget, __ATOMIC_RELAXED);
         int32_t rtSwapOpp = __atomic_load_n(&gX1EGpuDcvsSwapOpp, __ATOMIC_RELAXED);
@@ -1344,9 +1413,27 @@ static void gpuDcvsThread(void *, wait_result_t)
         const uint32_t dynMaxOpp = computeMaxAllowedOpp();
         gGmu.maxOpp = dynMaxOpp;
         int32_t tmCap = __atomic_load_n(&x1e_gpu_thermal_max_opp, __ATOMIC_RELAXED);
-        if (tmCap < static_cast<int32_t>(minOpp)) tmCap = static_cast<int32_t>(minOpp);
+        if (tmCap < static_cast<int32_t>(kMinSafeOpp)) tmCap = static_cast<int32_t>(kMinSafeOpp);
         if (tmCap > static_cast<int32_t>(dynMaxOpp)) tmCap = static_cast<int32_t>(dynMaxOpp);
-        const uint32_t effMaxOpp = static_cast<uint32_t>(tmCap);
+        const uint32_t thermalMaxOpp = static_cast<uint32_t>(tmCap);
+
+        // Battery-aware power profile resolution (AC/Perf stays 100% identical to mainline;
+        // Low-Power enforces an independent hard ceiling clamped below thermalMaxOpp).
+        const uint32_t pwrMode = static_cast<uint32_t>(x1ePowerEffectiveMode());
+        const int32_t rawDdrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
+        const int32_t rawSlumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
+        const int32_t rawSlumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
+        const bool expSlumMode = __atomic_load_n(&gX1EGpuSlumberExplicit, __ATOMIC_ACQUIRE) != 0;
+        const bool expSlumMs = __atomic_load_n(&gX1EGpuSlumberMsExplicit, __ATOMIC_ACQUIRE) != 0;
+        int32_t rawLpmCap = __atomic_load_n(&gX1EGpuLpmMaxOpp, __ATOMIC_RELAXED);
+        if (rawLpmCap < static_cast<int32_t>(kMinSafeOpp)) rawLpmCap = static_cast<int32_t>(kMinSafeOpp);
+        if (rawLpmCap > static_cast<int32_t>(dynMaxOpp)) rawLpmCap = static_cast<int32_t>(dynMaxOpp);
+        const auto knobs = x1e_dcvs::resolvePowerProfileKnobs(
+            pwrMode, thermalMaxOpp, rtSwapOpp, rtAnimOpp, rawDdrFloor,
+            rawSlumberMode, rawSlumberMs, expSlumMode, expSlumMs,
+            static_cast<uint32_t>(rawLpmCap));
+        const uint32_t effMaxOpp = knobs.maxOppCeiling;
+
         if (rtLock < 0) rtLock = 0;
         if (rtLock > static_cast<int32_t>(effMaxOpp)) rtLock = static_cast<int32_t>(effMaxOpp);
         if (rtTarget < 10) rtTarget = 10;
@@ -1358,9 +1445,17 @@ static void gpuDcvsThread(void *, wait_result_t)
         if (cBoost < 0) cBoost = 0;
         if (cBoost > static_cast<int32_t>(effMaxOpp)) cBoost = static_cast<int32_t>(effMaxOpp);
 
+        uint32_t effMinOpp = (!explicitMinBootArg && knobs.allowMinOpp1) ? kMinSafeOpp : minOpp;
+        if (effMinOpp > effMaxOpp) effMinOpp = effMaxOpp;
+        __atomic_store_n(&gGmu.lastEffMode, pwrMode, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGmu.lastEffSwapOpp, knobs.swapFloorOpp, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGmu.lastEffAnimOpp, knobs.animFloorOpp, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGmu.lastEffSlumberMode, knobs.slumberMode, __ATOMIC_RELAXED);
+        __atomic_store_n(&gGmu.lastEffSlumberMs, knobs.slumberMs, __ATOMIC_RELAXED);
+
         // S1 + M3 + 5.36: 550ms HID/cursor pre-lift + sustained UI animation streak + CPU/DPU DDR bandwidth floor.
         X1EPlatformShared *shared = x1ePlatformShared();
-        const int32_t ddrFloor = __atomic_load_n(&gX1EDdrBwFloor, __ATOMIC_RELAXED);
+        const int32_t ddrFloor = knobs.ddrFloor;
         uint32_t minBwIdx = 0u;
         bool inputActive = false;
         if (shared && __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u) {
@@ -1386,14 +1481,19 @@ static void gpuDcvsThread(void *, wait_result_t)
         } else if (nowNs >= lastSwapNs && (nowNs - lastSwapNs) > 80000000ULL) {
             swapAnimStreak = 0u;
         }
-        const bool animActive = (rtAnimOpp > 0 && swapAnimStreak >= 3u &&
+        const bool animActive = (knobs.animFloorOpp > 0u && swapAnimStreak >= 3u &&
                                  (!shared || __atomic_load_n(&shared->inputBoostDisabled, __ATOMIC_RELAXED) == 0u));
         if ((inputActive || animActive) && ddrFloor != 0)
             minBwIdx = 8u;
+        const bool mediaOrNpuActive = shared &&
+            (__atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
+             __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u);
+        if (mediaOrNpuActive && rawDdrFloor != 0) {
+            if (minBwIdx < 8u)
+                minBwIdx = 8u;
+        }
         if (ddrFloor != 0 &&
-            ((shared && (__atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u ||
-                         __atomic_load_n(&shared->vpuActiveCount, __ATOMIC_RELAXED) > 0u ||
-                         __atomic_load_n(&shared->cdspActiveCount, __ATOMIC_RELAXED) > 0u)) ||
+            ((shared && __atomic_load_n(&shared->cpuMaxClusterUtil, __ATOMIC_RELAXED) >= 45u) ||
              cur >= 9u)) {
             if (minBwIdx < 8u)
                 minBwIdx = 8u;
@@ -1402,12 +1502,12 @@ static void gpuDcvsThread(void *, wait_result_t)
         const bool ringBusy = x1eGpuRingBusy();
         const uint64_t lastIdleBaseNs = (lastSubmitNs > dcvsState.idleSinceNs) ? lastSubmitNs : dcvsState.idleSinceNs;
         const uint64_t idleDurationMs = (nowNs >= lastIdleBaseNs) ? ((nowNs - lastIdleBaseNs) / 1000000ULL) : 0ULL;
-        const int32_t slumberMode = __atomic_load_n(&gX1EGpuSlumberMode, __ATOMIC_ACQUIRE);
-        const int32_t slumberMs = __atomic_load_n(&gX1EGpuSlumberMs, __ATOMIC_RELAXED);
+        const int32_t slumberMode = knobs.slumberMode;
+        const uint32_t slumberMs = knobs.slumberMs;
 
         x1e_slumber::X1EGpuSlumberConfig sCfg = {
             (slumberMode > 0) ? 1u : 0u,
-            (slumberMs > 0) ? static_cast<uint32_t>(slumberMs) : x1e_slumber::kDefaultIdleThresholdMs
+            x1e_slumber::sanitizeIdleThresholdMs(slumberMs)
         };
         x1e_slumber::X1EGpuSlumberInput sIn = {
             slumberMode > 0,
@@ -1426,18 +1526,27 @@ static void gpuDcvsThread(void *, wait_result_t)
         };
         const x1e_slumber::X1EGpuSlumberAction sAct = x1e_slumber::evaluateSlumberAction(sCfg, sIn);
 
+        const bool thermalPressure = (tmCap < static_cast<int32_t>(dynMaxOpp)) ||
+            (shared && __atomic_load_n(&shared->gpuThermalPressure, __ATOMIC_ACQUIRE) != 0u);
+
         if (isSlumbering) {
             if (sAct == x1e_slumber::X1EGpuSlumberAction::kWake) {
                 if (x1eGpuWakeFromSlumber()) {
                     slumberFails = 0;
+                    lastT = mach_absolute_time();
                     lastBusy = readGmuBusyTicks();
                     cur = __atomic_load_n(&gGmu.curOpp, __ATOMIC_ACQUIRE);
-                    if (cur < minOpp) cur = minOpp;
+                    if (cur < effMinOpp) cur = effMinOpp;
                     dcvsState.curOpp = cur;
+                    dcvsState.idle = false;
                     dcvsState.idleSinceNs = nowNs;
+                    dcvsState.wakeEndNs = nowNs + 50000000ULL;
                     winBusyNs = 0;
                     winTotalNs = 0;
                     x1eAdrenoServiceRefreshTelemetry();
+                    // Wave 3A: Fix 250 ms post-wake slumber stall — return to active 10 ms cadence immediately.
+                    nextSleepMs = 10u;
+                    continue;
                 } else {
                     slumberFails++;
                 }
@@ -1450,6 +1559,33 @@ static void gpuDcvsThread(void *, wait_result_t)
             } else {
                 winTotalNs += dtNs;
             }
+            nextSleepMs = x1e_slumber::dcvsSleepMs(false, true, idleDurationMs, true, true);
+            continue;
+        }
+
+        // Wave 3A: Idle-exit first-window anti-dilution.
+        // When exiting a stretched idle sleep (>= 15 ms) on fresh GPU activity, close the idle window
+        // without dividing the burst by tens of ms of prior idle time, and step up immediately.
+        if (dcvsState.idle && dtNs >= 15000000ULL &&
+            (actDelta > 0ULL || swapDelta > 0ULL || computeDelta > 0ULL || ringBusy)) {
+            lastT = mach_absolute_time();
+            lastBusy = readGmuBusyTicks();
+            dcvsState.idle = false;
+            dcvsState.idleSinceNs = nowNs;
+            dcvsState.wakeEndNs = nowNs + 50000000ULL;
+            dcvsState.downCount = 0u;
+            uint32_t wakeTarget = (pwrMode == 0u) ? wakeOpp : x1e_dcvs::clampOpp(4u, effMinOpp, effMaxOpp);
+            if (rtLock > 0) wakeTarget = x1e_dcvs::clampOpp(static_cast<uint32_t>(rtLock), effMinOpp, effMaxOpp);
+            else if (wakeTarget > cur) wakeTarget = x1e_dcvs::clampBoostUnderThermalPressure(cur, wakeTarget, thermalPressure);
+            wakeTarget = x1e_dcvs::clampOpp(wakeTarget, effMinOpp, effMaxOpp);
+            if (wakeTarget > cur && voteGpuOpp(wakeTarget, minBwIdx)) {
+                cur = wakeTarget;
+                dcvsState.curOpp = cur;
+                dcvsState.holdAfterUp = 1u;
+                __atomic_add_fetch(&gGmu.dcvsWakeBoosts, 1ULL, __ATOMIC_RELAXED);
+                __atomic_add_fetch(&gGmu.dcvsChanges, 1ULL, __ATOMIC_RELAXED);
+            }
+            nextSleepMs = 10u;
             continue;
         }
 
@@ -1460,10 +1596,17 @@ static void gpuDcvsThread(void *, wait_result_t)
                 winBusyNs = 0;
                 winTotalNs = 0;
                 x1eAdrenoServiceRefreshTelemetry();
+                nextSleepMs = x1e_slumber::dcvsSleepMs(false, true, idleDurationMs, true, true);
                 continue;
             } else {
                 slumberFails++;
             }
+        } else {
+            const auto blk = x1e_slumber::classifySlumberBlocker(sCfg, sIn);
+            if (static_cast<uint32_t>(blk) < x1e_slumber::kBlockCount)
+                gGmu.slumberBlockCounts[static_cast<uint32_t>(blk)]++;
+            nextSleepMs = x1e_slumber::dcvsSleepMs(false, false, idleDurationMs,
+                                                   slumberMode > 0, cur <= effMinOpp);
         }
 
         const uint64_t busy = readGmuBusyTicks();
@@ -1475,12 +1618,15 @@ static void gpuDcvsThread(void *, wait_result_t)
         winTotalNs += dtNs;
         __atomic_fetch_add(&gGmu.measuredBusyNs, busyNs, __ATOMIC_RELAXED);
 
+        const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
+        const bool videoCadenceActive = videoCadence.observe(nowNs, swapDelta, sampleBusyPct, inputActive);
+
         x1e_dcvs::X1EDcvsParams params = {
-            minOpp,
+            effMinOpp,
             effMaxOpp,
-            wakeOpp,
+            (pwrMode == 0u) ? wakeOpp : x1e_dcvs::clampOpp(4u, effMinOpp, effMaxOpp),
             static_cast<uint32_t>(rtTarget),
-            static_cast<uint32_t>(rtSwapOpp),
+            videoCadenceActive ? 0u : knobs.swapFloorOpp,
             static_cast<uint32_t>(rtLock),
             120000000ULL, // 120 ms swap hold
             80000000ULL,  // 80 ms idle floor
@@ -1491,7 +1637,8 @@ static void gpuDcvsThread(void *, wait_result_t)
             dtNs,
             busyNs,
             swapDelta,
-            ringBusy
+            ringBusy,
+            thermalPressure
         };
 
         dcvsState.curOpp = cur;
@@ -1500,7 +1647,6 @@ static void gpuDcvsThread(void *, wait_result_t)
             __atomic_add_fetch(&gGmu.dcvsWakeBoosts, 1ULL, __ATOMIC_RELAXED);
 
         uint32_t want = dec.wantOpp;
-        const uint32_t sampleBusyPct = dtNs ? static_cast<uint32_t>((busyNs * 100ULL) / dtNs) : 0u;
         // Under preempt=3, all non-WindowServer UI apps share Ring 1 with compute workloads.
         // Only trigger full compute boost on real compute bursts (>=4 submits/10ms) or heavy GPU busy (>=55%),
         // preventing light animated desktop apps from pinning 1250 MHz and starving CPU multi-core power budget.
@@ -1511,34 +1657,37 @@ static void gpuDcvsThread(void *, wait_result_t)
         }
         if (cBoost > 0 && rtLock == 0 &&
             (realComputeBurst || (hasLastCompute && nowNs >= lastComputeNs && (nowNs - lastComputeNs) <= 80000000ULL && sampleBusyPct >= 45u))) {
-            const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), minOpp, effMaxOpp);
+            const uint32_t floorOpp = x1e_dcvs::clampOpp(static_cast<uint32_t>(cBoost), effMinOpp, effMaxOpp);
             if (want < floorOpp) {
                 want = floorOpp;
                 dcvsState.downCount = 0u;
             }
         }
         if (inputActive && rtLock == 0) {
-            // Active mouse/trackpad/keyboard interaction: instantly lift to effMaxOpp (1250 MHz) for 90Hz fluidity.
-            const uint32_t inputFloor = effMaxOpp;
+            // Active mouse/trackpad/keyboard interaction: effMaxOpp on AC, balanced floor on battery.
+            const uint32_t inputFloor = x1e_dcvs::clampOpp(knobs.inputFloorOpp, effMinOpp, effMaxOpp);
             if (want < inputFloor) {
                 want = inputFloor;
                 dcvsState.downCount = 0u;
             }
-        } else if (animActive && rtLock == 0) {
-            // 5.36: Sustained UI animation (>=25fps for >=30ms, e.g. inertial scroll / Mission Control / Space switch):
-            // keep >= 1100 MHz (or 1250 MHz under heavy blur/compositing >= 30% GPU busy) to prevent 90Hz->45Hz drops.
-            const uint32_t animFloor = (sampleBusyPct >= 30u)
+        } else if (animActive && !videoCadenceActive && rtLock == 0) {
+            // Sustained UI animation: 1100/1250 MHz on AC, moderate floor on battery unless GPU busy >= 45%.
+            const uint32_t animBusyThr = (pwrMode == 0u) ? 30u : 45u;
+            const uint32_t animFloor = (sampleBusyPct >= animBusyThr)
                 ? effMaxOpp
-                : x1e_dcvs::clampOpp(static_cast<uint32_t>(rtAnimOpp), minOpp, effMaxOpp);
+                : x1e_dcvs::clampOpp(knobs.animFloorOpp, effMinOpp, effMaxOpp);
             if (want < animFloor) {
                 want = animFloor;
                 dcvsState.downCount = 0u;
             }
         }
-        if (ddrFloor != 0 && sampleBusyPct >= 55u && minBwIdx < 8u)
+        if (rawDdrFloor != 0 && sampleBusyPct >= ((ddrFloor != 0) ? 55u : 65u) && minBwIdx < 8u)
             minBwIdx = 8u;
 
-        want = x1e_dcvs::clampOpp(want, minOpp, effMaxOpp);
+        if (thermalPressure && rtLock == 0) {
+            want = x1e_dcvs::clampBoostUnderThermalPressure(cur, want, true);
+        }
+        want = x1e_dcvs::clampOpp(want, effMinOpp, effMaxOpp);
         uint32_t wantBw = bwIndexForOpp(want);
         if (wantBw < minBwIdx)
             wantBw = minBwIdx;
@@ -1591,9 +1740,14 @@ volatile int32_t gX1EGpuDcvsTarget = 20;
 volatile int32_t gX1EGpuDcvsSwapOpp = 9;
 volatile int32_t gX1EGpuAnimOpp = 10;
 volatile int32_t gX1EGpuComputeBoost = 0;
+volatile int32_t gX1EGpuLpmMaxOpp = 3; /* Wave 1 (C2): Low-Power Mode hard ceiling (OPP 3 = 550 MHz) */
 volatile int32_t gX1EDdrBwFloor = 1;
-volatile int32_t gX1EGpuSlumberMode = 0;
+volatile int32_t gX1EGpuSlumberMode = 1;
 volatile int32_t gX1EGpuSlumberMs = 500;
+volatile int32_t gX1EGpuSleepClkGate = 1;
+volatile int32_t gX1EGpuRsccSleep = 2; /* R2/R4.0: 默认 2=GPU RSCC PDC_SLEEP 撤票 + CX_GDSC HW_CTRL，可用 x1e-gpu-rscc-sleep=0..2 覆盖 */
+volatile int32_t gX1EGpuSlumberExplicit = 0;
+volatile int32_t gX1EGpuSlumberMsExplicit = 0;
 volatile int32_t gX1EGpuOcMaxOpp = 0;
 
 uint32_t x1eGmuGetMaxAllowedOpp()
@@ -1740,8 +1894,8 @@ bool x1eGmuIsGxPowered()
 
 void x1eGmuPreSystemSleep()
 {
+    /* 仅标记睡眠状态，不唤醒 DCVS 线程以免与 PM 协调线程竞抢 gCp.lock */
     __atomic_store_n(&gGmu.systemSleeping, true, __ATOMIC_RELEASE);
-    wakeupDcvsThread();
 }
 
 void x1eGmuPostSystemWake()
@@ -1750,18 +1904,185 @@ void x1eGmuPostSystemWake()
     wakeupDcvsThread();
 }
 
+bool x1eGmuSystemSleepGateClocks(bool sleep)
+{
+    if (!gGmu.gpuccVa)
+        return false;
+    if (sleep) {
+        if (__atomic_load_n(&gX1EGpuSleepClkGate, __ATOMIC_ACQUIRE) == 0 || gGmu.sleepClksGated)
+            return true;
+        if (x1eGmuIsGxPowered())
+            return false;
+        /* R2: 关时钟前先执行 Linux a6xx_rpmh_stop 序列，通知 GPU RSCC/PDC 进入 sleep 撤销 GPU RPMh 投票 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) != 0 && !gGmu.rsccStopped &&
+            gGmu.gmuCore.va && gGmu.rscc.va) {
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bool stopped = false;
+            uint32_t st0 = 0u;
+            for (unsigned i = 0u; i < 1000u; i++) {
+                st0 = rd32(gGmu.rscc.va, kRsccStatus0Drv0 * 4u);
+                if ((st0 & (1u << 16)) != 0u) {
+                    stopped = true;
+                    break;
+                }
+                IODelay(10);
+            }
+            gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            gGmu.rsccLastStatus0 = st0;
+            gGmu.rsccStopped = true;
+            if (stopped) {
+                gGmu.rsccStopOk++;
+                IOLog("[x1e-gpu] RSCC PDC sleep ok (status0=%#x)\n", st0);
+            } else {
+                gGmu.rsccStopFail++;
+                IOLog("[x1e-gpu] RSCC PDC sleep timeout (status0=%#x)\n", st0);
+            }
+        }
+        (void)gGmu.gccGpu.open(kGccGpuPhys, kGccGpuBytes);
+        auto clrBit0 = [](volatile uint32_t *base, uint32_t off) {
+            if (!base) return;
+            uint32_t v = rd32(base, off);
+            if (v != 0xFFFFFFFFu && (v & 1u) != 0u)
+                wr32(base, off, v & ~1u);
+        };
+        /* M3: GX 断电且 CM3 复位后关闭非保留时钟分支与 DDR/MEMNOC 投票时钟（保留 CX_GDSC 与 SMMU CB0） */
+        clrBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
+        clrBit0(gGmu.gpuccVa, kCcDemetCbcr);
+        clrBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
+        clrBit0(gGmu.gpuccVa, kCcCxoCbcr);
+        if (gGmu.gccGpu.va) {
+            clrBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
+            clrBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
+        }
+        /* R4.0: mode>=2 时将 GPU_CC CX_GDSC (0x9108) 切入 HW_CTRL 允许硬件随 CX 自动塌陷 */
+        if (__atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE) >= 2 && !gGmu.cxGdscHwSet) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu) {
+                gGmu.cxGdscSaved = cxv;
+                wr32(gGmu.gpuccVa, kCcCxGdscr, cxv | (1u << 1));
+                gGmu.cxGdscSleepVal = rd32(gGmu.gpuccVa, kCcCxGdscr);
+                gGmu.cxGdscHwSet = true;
+            }
+        }
+        gGmu.sleepClksGated = true;
+        return true;
+    }
+
+    if (!gGmu.sleepClksGated)
+        return true;
+    if (gGmu.cxGdscHwSet) {
+        wr32(gGmu.gpuccVa, kCcCxGdscr, gGmu.cxGdscSaved);
+        for (unsigned w = 0u; w < 500u; w++) {
+            uint32_t cxv = rd32(gGmu.gpuccVa, kCcCxGdscr);
+            if (cxv != 0xFFFFFFFFu && (cxv & 0x80000000u) != 0u)
+                break;
+            IODelay(2);
+        }
+        gGmu.cxGdscHwSet = false;
+    }
+    auto setBit0 = [](volatile uint32_t *base, uint32_t off) {
+        if (!base) return;
+        uint32_t v = rd32(base, off);
+        if (v != 0xFFFFFFFFu && (v & 1u) == 0u)
+            wr32(base, off, v | 1u);
+    };
+    if (gGmu.gccGpu.va) {
+        setBit0(gGmu.gccGpu.va, kGccMemnocGfxOff);
+        setBit0(gGmu.gccGpu.va, kGccDdrssGpuAxiOff);
+    }
+    setBit0(gGmu.gpuccVa, kCcCxoCbcr);
+    setBit0(gGmu.gpuccVa, kCcHubCxIntCbcr);
+    setBit0(gGmu.gpuccVa, kCcDemetCbcr);
+    setBit0(gGmu.gpuccVa, kCcCxGmuCbcr);
+    for (unsigned w = 0u; w < 500u; w++) {
+        uint32_t cbcr = rd32(gGmu.gpuccVa, kCcCxGmuCbcr);
+        if (cbcr != 0xFFFFFFFFu && (cbcr & 0x80000000u) == 0u)
+            break;
+        IODelay(1);
+    }
+    gGmu.sleepClksGated = false;
+    /* R2: 恢复时钟后执行 Linux a6xx_rpmh_start 序列，将 GPU RSCC/PDC 唤醒回运行态 */
+    if (gGmu.rsccStopped && gGmu.gmuCore.va && gGmu.rscc.va) {
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 1u << 1);
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool acked = false;
+        uint32_t ack = 0u;
+        for (unsigned i = 0u; i < 1000u; i++) {
+            ack = gmuRd(gGmu.gmuCore.va, kGmuRsccControlAck);
+            if ((ack & (1u << 1)) != 0u) {
+                acked = true;
+                break;
+            }
+            IODelay(10);
+        }
+        bool idle = false;
+        if (acked) {
+            for (unsigned i = 0u; i < 1000u; i++) {
+                if (rd32(gGmu.rscc.va, kRsccSeqBusyDrv0 * 4u) == 0u) {
+                    idle = true;
+                    break;
+                }
+                IODelay(10);
+            }
+        }
+        gmuWr(gGmu.gmuCore.va, kGmuRsccControlReq, 0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+        gGmu.rsccLastAck = ack;
+        gGmu.rsccStopped = false;
+        if (acked && idle) {
+            gGmu.rsccStartOk++;
+            IOLog("[x1e-gpu] RSCC PDC wake ok (ack=%#x)\n", ack);
+        } else {
+            gGmu.rsccStartFail++;
+            IOLog("[x1e-gpu] RSCC PDC wake timeout (ack=%#x idle=%d)\n", ack, idle ? 1 : 0);
+        }
+    }
+    return true;
+}
+
+void x1eGmuFormatRsccStats(char *buf, size_t len)
+{
+    if (!buf || len == 0u)
+        return;
+    snprintf(buf, len,
+             "mode=%d stopped=%d stop_ok=%llu stop_fail=%llu start_ok=%llu start_fail=%llu status0=%#x ack=%#x cx_gdsc=%#x(slp=%#x)",
+             __atomic_load_n(&gX1EGpuRsccSleep, __ATOMIC_ACQUIRE),
+             gGmu.rsccStopped ? 1 : 0,
+             static_cast<unsigned long long>(gGmu.rsccStopOk),
+             static_cast<unsigned long long>(gGmu.rsccStopFail),
+             static_cast<unsigned long long>(gGmu.rsccStartOk),
+             static_cast<unsigned long long>(gGmu.rsccStartFail),
+             gGmu.rsccLastStatus0, gGmu.rsccLastAck,
+             gGmu.gpuccVa ? rd32(gGmu.gpuccVa, kCcCxGdscr) : 0u,
+             gGmu.cxGdscSleepVal);
+}
+
 void x1eGmuStartDcvs()
 {
     uint32_t wantDcvs = 0u;
     PE_parse_boot_argn("x1e-gpu-dcvs", &wantDcvs, sizeof(wantDcvs));
-    uint32_t slumberArg = 0u;
-    PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg));
-    __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t slumberArg = 1u; /* M3: 实机已验证稳定，默认开启 GX Slumber，可用 x1e-gpu-slumber=0/1 显式锁定 */
+    if (PE_parse_boot_argn("x1e-gpu-slumber", &slumberArg, sizeof(slumberArg))) {
+        __atomic_store_n(&gX1EGpuSlumberMode, slumberArg ? 1 : 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EGpuSlumberExplicit, 1, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&gX1EGpuSlumberMode, 1, __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EGpuSlumberExplicit, 0, __ATOMIC_RELEASE);
+    }
+    uint32_t sleepClkArg = 1u;
+    PE_parse_boot_argn("x1e-gpu-sleep-clk", &sleepClkArg, sizeof(sleepClkArg));
+    __atomic_store_n(&gX1EGpuSleepClkGate, sleepClkArg ? 1 : 0, __ATOMIC_RELEASE);
+    uint32_t rsccSleepArg = 2u;
+    if (PE_parse_boot_argn("x1e-gpu-rscc-sleep", &rsccSleepArg, sizeof(rsccSleepArg)) && rsccSleepArg <= 2u)
+        __atomic_store_n(&gX1EGpuRsccSleep, static_cast<int32_t>(rsccSleepArg), __ATOMIC_RELEASE);
     uint32_t slumberMsArg = x1e_slumber::kDefaultIdleThresholdMs;
     if (PE_parse_boot_argn("x1e-gpu-slumber-ms", &slumberMsArg, sizeof(slumberMsArg))) {
         __atomic_store_n(&gX1EGpuSlumberMs,
                          static_cast<int32_t>(x1e_slumber::sanitizeIdleThresholdMs(slumberMsArg)),
                          __ATOMIC_RELEASE);
+        __atomic_store_n(&gX1EGpuSlumberMsExplicit, 1, __ATOMIC_RELEASE);
     }
     const uint32_t maxAllowed = computeMaxAllowedOpp();
     uint32_t cBoost = 0u;
@@ -1797,21 +2118,21 @@ void x1eGmuStartDcvs()
 void x1eGmuNotifyActivity()
 {
     __atomic_add_fetch(&gGmu.activityCount, 1ULL, __ATOMIC_RELAXED);
-    if (x1eGpuIsSlumbering())
+    if (x1eGpuIsSlumbering() || __atomic_load_n(&gGmu.dcvsLongSleep, __ATOMIC_ACQUIRE) != 0u)
         wakeupDcvsThread();
 }
 
 void x1eGmuNotifySwap()
 {
     __atomic_add_fetch(&gGmu.swapCount, 1ULL, __ATOMIC_RELAXED);
-    if (x1eGpuIsSlumbering())
+    if (x1eGpuIsSlumbering() || __atomic_load_n(&gGmu.dcvsLongSleep, __ATOMIC_ACQUIRE) != 0u)
         wakeupDcvsThread();
 }
 
 void x1eGmuNotifyCompute()
 {
     __atomic_add_fetch(&gGmu.computeCount, 1ULL, __ATOMIC_RELAXED);
-    if (x1eGpuIsSlumbering())
+    if (x1eGpuIsSlumbering() || __atomic_load_n(&gGmu.dcvsLongSleep, __ATOMIC_ACQUIRE) != 0u)
         wakeupDcvsThread();
 }
 
@@ -1836,6 +2157,31 @@ void x1eGmuGetDcvsStats(X1EGpuDcvsStats *out)
     out->changes     = __atomic_load_n(&gGmu.dcvsChanges, __ATOMIC_RELAXED);
     out->failedVotes = __atomic_load_n(&gGmu.dcvsFailedVotes, __ATOMIC_RELAXED);
     out->wakeBoosts  = __atomic_load_n(&gGmu.dcvsWakeBoosts, __ATOMIC_RELAXED);
+}
+
+void x1eGmuGetPowerStats(X1EGpuPowerStats *out)
+{
+    if (!out) return;
+    out->effMode        = __atomic_load_n(&gGmu.lastEffMode, __ATOMIC_RELAXED);
+    out->effSwapOpp     = __atomic_load_n(&gGmu.lastEffSwapOpp, __ATOMIC_RELAXED);
+    out->effAnimOpp     = __atomic_load_n(&gGmu.lastEffAnimOpp, __ATOMIC_RELAXED);
+    out->effSlumberMode = __atomic_load_n(&gGmu.lastEffSlumberMode, __ATOMIC_RELAXED);
+    out->effSlumberMs   = __atomic_load_n(&gGmu.lastEffSlumberMs, __ATOMIC_RELAXED);
+    out->dcvsTicks      = __atomic_load_n(&gGmu.dcvsTicks, __ATOMIC_RELAXED);
+    uint64_t activeNs = 0ULL;
+    uint64_t weighted = 0ULL;
+    for (uint32_t i = 0; i < kNumGpuOpps; ++i) {
+        const uint64_t ns = gGmu.oppTimeNs[i];
+        out->oppTimeNs[i] = ns;
+        if (i > 0u) {
+            activeNs += ns;
+            weighted += (ns / 1000ULL) * static_cast<uint64_t>(kGpuOpps[i].khz / 1000u);
+        }
+    }
+    out->avgActiveMHz = (activeNs >= 1000ULL)
+        ? static_cast<uint32_t>(weighted / (activeNs / 1000ULL)) : 0u;
+    for (uint32_t b = 0; b < x1e_slumber::kBlockCount; ++b)
+        out->slumberBlocks[b] = gGmu.slumberBlockCounts[b];
 }
 
 uint32_t x1eGmuGetCurMHz()
