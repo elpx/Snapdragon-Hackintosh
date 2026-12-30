@@ -1,9 +1,13 @@
-# ASUS Vivobook S15 task TODO (updated 2026-12-27)
+# ASUS Vivobook S15 task TODO (updated 2026-12-30)
 
 > 自验证优先：只把能在本机通过日志/探针/构建结果验证的修复列入执行项；需要用户登录桌面或上游未修复的项目单独标注为阻塞。
 
 ## Active / completed self-verifiable fixes
 
+- [x] **iicto 非 Metal 同步批次 asus2 实测（2026-12-30，部分通过）**
+  - 分支 `ai/iicto-nonmetal-sync-27.3` 在 asus2 Ubuntu 上用 DVM k27 `5fbc13b` 构建（`build/26C60/build-20261230-iicto.log`，58 个 XNU 补丁）：`0034` inner-shareable 启用；`0026` 从 series 移除（DVM 基线已包含等价的 `59bd9d6` 全四 PAC key 关闭提交，直接套用会冲突）；`0047` 仍禁用。`verify_fileset_layout PASS`（109 members / 15 native kexts / 476593 chained pointers），`verify_26c60` 通过；KC SHA-256 `1780486504541d8164f9ba733896770392165c613114853003e8808b9c42d409`，ADT `79ed332db9b32068e112daec9b0cbfee5c5c8a4e6590219b6f8226fd381deaf2`，`gpuaddon`/`trustcache` 未变。宿主测试通过：`test_gpu_slumber`、`test_usb4_rx_policy`、`test_audio_idle_policy`、`test_fastrpc_poll_policy`、`test_awdl_idle_ps`、`test_wifi_power_policy`、`test_wifi_phy_ie`、`test_wifi_driver_availability`、`test_wifi_quality`、`test_wifi_scan_cache_notify`、`test_bt_h4_dlc`（112 checks）、`test-awdl-hwdp-quiesce.py`、`test-wmi-scan-priority.py`、`tools/test_update.py`。
+  - 部署备份 `build/esp-backup/full-ESP-20261230-002904`、`gpt-20261230-002904.dump`、`gpt-primary/backup-20261230-002904.bin`、`efibootmgr-before-20261230-002904.txt`；`deploy-esp.sh --kc-profile 26C60` 一次性 `BootNext=0002`（重建的 UniXNU 启动项；`BootOrder` 保持 `0000,0001`）。asus2 macOS 27.3/26C60 启动：15 native kext，`debug.x1e_boot_wdog=0`、`debug.x1e_smc=1`，Wi-Fi 支持 PHY `ax/be` 并以 802.11ax 信道 52 80MHz 连接，BT 统计含 `dlc_inj=0`，GPU resets 0，音频 `st=70 spk ok=1 mic ok=1 pk=376`。3 次强制 s2idle（`debug.x1e_sleep_max=8/8/5`）`count=3 aborts=0 last_reason=timer(5) total_ms=21005`，最后唤醒后继续运行 >50 s；p20 日志确认 GWDT armed/disarmed，0059 的 `x1e-reboot` 全阶段记录且 watchdog 未超时；`x1e-shutdown-unmount` 已安装运行，重启时日志记录 `SIGTERM received`、`fskit/lifs mounts remaining=0`、`killed idle fskit appexes`。
+  - 未通过/遗留：重启仍生成新的 `shutdown_stall_2026-12-30-003319_MacBook-Pro.shutdownStall`，launchd `DOMAIN_DEACTIVATE` 仍等待约 5 s，说明 0059/PR #29 的内核+用户态部分未根治 ASUS 的 launchd stall。未做硬件验证：`0034` 前后内存基准、实际 AirDrop/AWDL、BLE 配对/LE 音频、USB4 设备流量、AV1 10-bit 播放、摄像头、`test_av1_depth.mm`/`test_decoder_finish.mm` macOS 宿主测试；`#113` 仅宿主机单测，未做 Wi-Fi 开关循环。
 - [x] **Weather / VFX `Depth32Float_Stencil8` mip 纹理崩溃（GPU bundle）**
   - Root cause: `newTextureWithDescriptor:` rejected TILE6_3 depth/stencil mip pyramids (`tiled63_depth_mips_unsupported`), VFX then hit `TexturePool.swift:62 Fatal error: Unable to allocate render target`.
   - Fix: add `NativeMetal-x1e-weather-depth-mips.patch` (ObjC++ split D32F/S8 TILE6_3 mip layout + plane views + per-mip depth attachment; Rust FFI accepts sub-level D32F/S8 TILE6_3 views).

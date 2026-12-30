@@ -514,14 +514,14 @@ static inline bool parseAv1CConfig(const uint8_t *p, uint32_t n, DecStreamConfig
     const uint32_t subsX  = (p[2] >> 3) & 1u;
     const uint32_t subsY  = (p[2] >> 2) & 1u;
     if (p[3] & 0xE0u) return fail("av1c_rsv");
-    if (prof != 0u || high != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
+    if (prof != 0u || twelve != 0u || mono != 0u || !subsX || !subsY || tier != 0u || level > 17u)
         return fail("av1c_prof_lvl");
     if (cfg.width < 16u || cfg.height < 16u || cfg.width > 4096u || cfg.height > 2176u)
         return fail("av1c_dims");
 
     cfg.codedW     = (cfg.width + 15u) & ~15u;
     cfg.codedH     = (cfg.height + 15u) & ~15u;
-    cfg.bitDepth   = 8u;
+    cfg.bitDepth   = high ? 10u : 8u;
     cfg.hfiCodec   = 4u;
     cfg.hfiProfile = 0u;
     cfg.hfiLevel   = level;
@@ -1017,6 +1017,7 @@ private:
 
     void workerLoop() {
         bool vpuDrainedForFin = false;
+        auto lastProgress = std::chrono::steady_clock::now();
         while (true) {
             uint32_t submitSlot = UINT32_MAX;
             std::vector<uint8_t> submitAu;
@@ -1048,7 +1049,11 @@ private:
                     vpuDrainedForFin = false;
                     sendStatusReply(cc("dfin"), req, 0);
                 } else if (finishWanted && submitSlot == UINT32_MAX && haveSubmitted && !vpuDrainedForFin) {
-                    needDrainForFin = true;
+                    // dfin can be followed by more pictures from the same GOP.
+                    // A hardware drain can discard their references. Let submitted
+                    // pictures complete normally, keeping one drain for a stalled VPU.
+                    needDrainForFin = std::chrono::steady_clock::now() - lastProgress >=
+                                      std::chrono::milliseconds(500);
                 }
             }
 
@@ -1060,6 +1065,7 @@ private:
                         if (f.token == submitToken) { f.submitted = true; break; }
                     }
                     ++totalSubmitted;
+                    lastProgress = std::chrono::steady_clock::now();
                     vpuDrainedForFin = false;
                 } else if (subRc < 0) {
                     std::lock_guard<std::mutex> lk(mu);
@@ -1077,6 +1083,7 @@ private:
             X1EVtVpuDecPollResp ev{};
             const int pr = (vpuSlot != UINT32_MAX) ? bridge.decPoll(vpuSlot, ev, haveSubmitted ? 1u : 0u) : -1;
             if (pr > 0) {
+                lastProgress = std::chrono::steady_clock::now();
                 uint32_t dfl = 1u;
                 bool matched = false;
                 uint64_t syncReq = 0;
